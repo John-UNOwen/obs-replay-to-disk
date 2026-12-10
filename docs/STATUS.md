@@ -2766,3 +2766,59 @@ different hash.
   CMakeLists.txt` exit 0.
 - Docs: the README Extra encoder settings row states the Apply refusal and the
   start warning, and `docs/manual-tests.md` has a matching check.
+
+## Settings dialog regrouped into sections (2026-12-10)
+
+- Layout: a Status box (state dot, state text, Start Buffer, Save Replay), then
+  Buffer, Files, Video and audio, and Process watcher sections
+  (`src/ui/settings-dialog.cpp` `build_ui`). Row labels of all sections get
+  the widest label's width, so the fields line up in one column.
+- The hint, last-saved and error lines hide while empty, so an idle dialog
+  shows one status row. The dot is grey (off), green (buffering), blue
+  (saving) or amber (starting or stopping).
+- Settings from is a dropdown (OBS recording, OBS streaming, Manual). With an
+  OBS source the manual rows are hidden and one line shows what
+  `rr_settings_resolve_source_quiet` resolves to (encoder display name, CBR
+  bitrate or constant quality level, audio tracks, audio bitrate). Only the
+  bitrate or the quality row is shown, matching the rate control. The extra
+  JSON box is folded unless it holds something other than `{}`. The window
+  resizes to the new content after each switch (`fit_height`).
+- The disk estimate sits next to Length, and the full sentence with the
+  full-window save headroom is its tooltip. The follow source dropdown sits
+  next to its checkbox and is enabled only while that box is ticked. The
+  always-on watcher hint is gone; Apply still refuses inert watcher settings.
+- No change to saved settings, validation or engine behaviour.
+- Checked on the rig from screenshots of the Release build: manual layout
+  (636x1084), OBS-recording layout with summary
+  `x264, CBR 6000 kbps. Audio: track 1 at 160 kbps.` (636x877), and a source
+  switch to Manual, JSON unfold and switch back (1084, 1178, 877 px) driven by
+  a temporary timer hook that was removed before commit. A running buffer was
+  not shown. Release and Debug builds 0 warnings, ctest 3/3 in both,
+  clang-format 19.1.1 and gersemi clean.
+
+## Collapsible dialog sections (2026-12-10)
+
+- Buffer, Files, Video and audio, and Process watcher each have a flat
+  header button with an arrow. Collapsed, the section shows one muted
+  summary line built from the widgets (`update_section_summaries`), for
+  example `30 min, Full window, About 6.3 GiB on disk` or
+  `Saves to C:\Users\<user>\Videos`.
+- Open or closed is stored per section in OBS's `user.ini`, section
+  `[ReplayToDisk]`, keys `BufferOpen`, `FilesOpen`, `EncodingOpen`,
+  `WatchOpen` (saved with `config_save_safe` on each click). Defaults: all
+  open except Process watcher. `settings.json` is unchanged.
+- Apply opens the section of the field it refuses before showing the
+  message (`reveal_section`), and unfolds the JSON box for a JSON error.
+- The extra JSON Apply check runs only with Settings from on Manual. With an
+  OBS source the box is hidden and the engine does not use it, so a refusal
+  there would point at a field the user cannot see.
+- The status box has no title now. The theme's title padding is removed with
+  a per-box style sheet (`plain_box`).
+- Rig screenshots of the Release build: default (Process watcher collapsed,
+  636x978), all collapsed (636x447), OBS recording source with two sections
+  collapsed (636x619), all open with Manual and JSON (636x1180). A collapse
+  remembered through `set_section_open(..., true)` wrote `FilesOpen=false` to
+  the rig's `user.ini`, and the next OBS start opened the dialog with Files
+  collapsed (636x856). These states were driven by a temporary timer hook,
+  removed before commit, and the rig's `user.ini` key was removed after.
+  Clicking the headers by hand was not automated.
