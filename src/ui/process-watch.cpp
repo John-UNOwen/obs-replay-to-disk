@@ -41,6 +41,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include "plugin/engine.h"
@@ -71,6 +72,13 @@ static QStringList parse_watch_list(const char *raw)
 			out.append(name);
 	}
 	return out;
+}
+
+/* The dialog's Apply check shares this parse, so an empty list means the same
+ * there as on the tick (spaces and bare commas parse to no names). */
+extern "C" int rr_process_watch_name_count(const char *raw)
+{
+	return (int)parse_watch_list(raw).size();
 }
 
 /* ------------------------------------------------------------- foreground */
@@ -169,16 +177,9 @@ struct find_ctx {
 	obs_source_t *found; /* ref owned by the caller */
 };
 
-static bool enum_items(obs_scene_t *scene, obs_sceneitem_t *item, void *data);
-
-static bool scan_scene(obs_source_t *scene_source, struct find_ctx *ctx)
-{
-	obs_scene_t *scene = obs_scene_from_source(scene_source);
-	if (scene)
-		obs_scene_enum_items(scene, enum_items, ctx);
-	return true;
-}
-
+/* A group item's sub-scene only answers to the group API:
+ * obs_scene_from_source matches id "scene" alone (libobs/obs-scene.c), so a
+ * group walked as a scene is skipped whole and its captures stay invisible. */
 static bool enum_items(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
 {
 	UNUSED_PARAMETER(scene);
@@ -189,9 +190,23 @@ static bool enum_items(obs_scene_t *scene, obs_sceneitem_t *item, void *data)
 		ctx->found = obs_source_get_ref(src);
 		return false; /* stop */
 	}
-	if (obs_scene_from_source(src))
-		obs_scene_enum_items(obs_scene_from_source(src), enum_items, ctx);
-	return true;
+
+	if (obs_sceneitem_is_group(item)) {
+		obs_sceneitem_group_enum_items(item, enum_items, ctx);
+	} else {
+		obs_scene_t *child = obs_scene_from_source(src);
+		if (child)
+			obs_scene_enum_items(child, enum_items, ctx);
+	}
+	return !ctx->found; /* a nested walk answered: stop the outer one too */
+}
+
+static obs_source_t *find_capture_in_scene(obs_scene_t *scene, const char *uuid)
+{
+	struct find_ctx ctx = {uuid, nullptr};
+	if (scene)
+		obs_scene_enum_items(scene, enum_items, &ctx);
+	return ctx.found;
 }
 
 static obs_source_t *find_capture_source_by_uuid(const char *uuid)
@@ -199,15 +214,15 @@ static obs_source_t *find_capture_source_by_uuid(const char *uuid)
 	struct obs_frontend_source_list scenes = {0};
 	obs_frontend_get_scenes(&scenes);
 
-	struct find_ctx ctx = {uuid, nullptr};
-	for (size_t i = 0; i < scenes.sources.num && !ctx.found; i++)
-		scan_scene(scenes.sources.array[i], &ctx);
+	obs_source_t *found = nullptr;
+	for (size_t i = 0; i < scenes.sources.num && !found; i++)
+		found = find_capture_in_scene(obs_scene_from_source(scenes.sources.array[i]), uuid);
 
 	for (size_t i = 0; i < scenes.sources.num; i++)
 		obs_source_release(scenes.sources.array[i]);
 	bfree(scenes.sources.array);
 
-	return ctx.found;
+	return found;
 }
 
 struct enum_all_ctx {
@@ -229,11 +244,17 @@ static bool enum_all_items(obs_scene_t *scene, obs_sceneitem_t *item, void *data
 	if (is_capture_id(obs_source_get_id(src)))
 		ctx->cb(ctx->data, obs_source_get_uuid(src), full.toUtf8().constData());
 
+	/* Group contents live in a sub-scene under id "group", which
+	 * obs_scene_from_source does not answer, so descend through the item. */
+	const bool is_group = obs_sceneitem_is_group(item);
 	obs_scene_t *child = obs_scene_from_source(src);
-	if (child) {
+	if (is_group || child) {
 		const QString saved = ctx->prefix;
 		ctx->prefix = full;
-		walk_scene(child, ctx);
+		if (is_group)
+			obs_sceneitem_group_enum_items(item, enum_all_items, ctx);
+		else
+			walk_scene(child, ctx);
 		ctx->prefix = saved;
 	}
 	return true;
@@ -244,25 +265,128 @@ static void walk_scene(obs_scene_t *scene, struct enum_all_ctx *ctx)
 	obs_scene_enum_items(scene, enum_all_items, ctx);
 }
 
+/* The picker walk for one scene, with "Scene/..." display paths. */
+static void walk_capture_sources(obs_scene_t *scene, const char *scene_name,
+				 void (*cb)(void *, const char *uuid, const char *display), void *data)
+{
+	struct enum_all_ctx ctx = {cb, data, QString::fromUtf8(scene_name ? scene_name : "")};
+	walk_scene(scene, &ctx);
+}
+
 extern "C" void rr_process_watch_enum_capture_sources(void (*cb)(void *data, const char *uuid, const char *display),
 						      void *data)
 {
 	struct obs_frontend_source_list scenes = {0};
 	obs_frontend_get_scenes(&scenes);
 
-	struct enum_all_ctx ctx = {cb, data, QString()};
 	for (size_t i = 0; i < scenes.sources.num; i++) {
 		obs_scene_t *scene = obs_scene_from_source(scenes.sources.array[i]);
 		if (!scene)
 			continue;
 		/* display paths are anchored at the top-level scene name */
-		ctx.prefix = QString::fromUtf8(obs_source_get_name(scenes.sources.array[i]));
-		walk_scene(scene, &ctx);
+		walk_capture_sources(scene, obs_source_get_name(scenes.sources.array[i]), cb, data);
 	}
-	ctx.prefix.clear();
 	for (size_t i = 0; i < scenes.sources.num; i++)
 		obs_source_release(scenes.sources.array[i]);
 	bfree(scenes.sources.array);
+}
+
+struct group_probe_ctx {
+	const char *uuid;
+	QString path;
+};
+
+static void group_probe_cb(void *data, const char *uuid, const char *display)
+{
+	struct group_probe_ctx *p = (struct group_probe_ctx *)data;
+	if (p->path.isEmpty() && strcmp(uuid, p->uuid) == 0)
+		p->path = QString::fromUtf8(display);
+}
+
+struct group_live_ctx {
+	char uuid[64];
+	int paths;
+};
+
+static void group_probe_live_cb(void *data, const char *uuid, const char *display)
+{
+	struct group_live_ctx *ctx = (struct group_live_ctx *)data;
+	const char *slash = strchr(display, '/');
+	if (!slash || !strchr(slash + 1, '/'))
+		return;
+	ctx->paths++;
+	if (!ctx->uuid[0])
+		snprintf(ctx->uuid, sizeof(ctx->uuid), "%s", uuid ? uuid : "");
+	obs_log(LOG_INFO, "selftest: watch picker grouped path '%s'", display);
+}
+
+/* Selftest hook (RR_SELFTEST=watch): a grouped capture must be listed as
+ * "Scene/Group/Name" and resolve for follow. Runs the same walkers on a
+ * throwaway private scene, which never reaches OBS's scene list. UI thread. */
+extern "C" bool rr_process_watch_selftest_group_probe(void)
+{
+	obs_scene_t *scene = obs_scene_create_private("rr_watch_group_probe");
+	if (!scene) {
+		obs_log(LOG_WARNING, "selftest: watch group probe failed: private scene create failed");
+		return false;
+	}
+
+	bool ok = false;
+	obs_sceneitem_t *group_item = obs_scene_add_group(scene, "rr_watch_group_probe_group");
+	obs_scene_t *group_scene = group_item ? obs_sceneitem_group_get_scene(group_item) : nullptr;
+	obs_source_t *cap = nullptr;
+	obs_sceneitem_t *cap_item = nullptr;
+	if (group_scene) {
+		cap = obs_source_create("window_capture", "rr_watch_group_probe_cap", nullptr, nullptr);
+		if (cap)
+			cap_item = obs_scene_add(group_scene, cap);
+	}
+
+	if (group_item && cap_item) {
+		const char *uuid = obs_source_get_uuid(cap);
+		const char *scene_name = obs_source_get_name(obs_scene_get_source(scene));
+		const char *group_name = obs_source_get_name(obs_sceneitem_get_source(group_item));
+		const char *cap_name = obs_source_get_name(cap);
+		char want[512];
+		snprintf(want, sizeof(want), "%s/%s/%s", scene_name ? scene_name : "", group_name ? group_name : "",
+			 cap_name ? cap_name : "");
+
+		struct group_probe_ctx probe = {uuid, QString()};
+		walk_capture_sources(scene, scene_name, group_probe_cb, &probe);
+		obs_source_t *found = find_capture_in_scene(scene, uuid);
+		const bool listed = probe.path == QString::fromUtf8(want);
+		const bool resolved = found != nullptr;
+		if (found)
+			obs_source_release(found);
+		ok = listed && resolved;
+		obs_log(LOG_INFO, "selftest: watch group probe %s (path='%s' want='%s' listed=%d resolved=%d)",
+			ok ? "ok" : "FAIL", probe.path.toUtf8().constData(), want, listed, resolved);
+	} else {
+		obs_log(LOG_WARNING, "selftest: watch group probe failed: could not build scene/group/capture");
+	}
+
+	/* Separate from the probe's verdict: a rig fixture with a grouped capture
+	 * in the collection shows the frontend walk and the follow lookup. The
+	 * lookup runs after the walk because find_capture_source_by_uuid locks the
+	 * same scenes again. */
+	struct group_live_ctx live = {{0}, 0};
+	rr_process_watch_enum_capture_sources(group_probe_live_cb, &live);
+	if (live.uuid[0]) {
+		obs_source_t *found = find_capture_source_by_uuid(live.uuid);
+		obs_log(LOG_INFO, "selftest: watch picker grouped resolve %s (grouped paths=%d)", found ? "ok" : "FAIL",
+			live.paths);
+		if (found)
+			obs_source_release(found);
+	}
+
+	if (cap_item)
+		obs_sceneitem_remove(cap_item);
+	if (cap)
+		obs_source_release(cap);
+	if (group_item)
+		obs_sceneitem_remove(group_item);
+	obs_scene_release(scene);
+	return ok;
 }
 
 /* ------------------------------------------------------- process snapshot */
@@ -511,9 +635,21 @@ static void watch_frontend_event(enum obs_frontend_event event, void *data)
 	switch (event) {
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
+		drop_cached_src();
+		reset_follow_state();
+		break;
 	case OBS_FRONTEND_EVENT_EXIT:
 		drop_cached_src();
 		reset_follow_state();
+		/* OBS clears its frontend callbacks right after EXIT, so the
+		 * unload removal would only log "no callbacks". Detach here
+		 * while the API still answers. Self-removal is safe: OBS walks
+		 * the list backwards, so the next index still points at an
+		 * earlier entry. */
+		if (g_watch_event_hooked) {
+			obs_frontend_remove_event_callback(watch_frontend_event, NULL);
+			g_watch_event_hooked = false;
+		}
 		break;
 	default:
 		break;

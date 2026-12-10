@@ -10,14 +10,16 @@
  *   encoder id          simple mode stores symbolic names ("x264", "nvenc",
  *                       "qsv", "amd", … plus codec suffixes): mapped with the
  *                       same table OBS uses. Advanced mode stores the id.
- *   rate control        bitrate-based modes (CBR, VBR, QVBR, LA_CBR, NVENC
- *                       CQVBR, …) become CBR at the configured bitrate
- *                       (D14: the plugin has no VBR; CQVBR's bitrate is
- *                       hidden in OBS's UI but still drives its encoder);
- *                       CRF/CQP/ICQ/LDCQ become CQP at the configured quality
- *                       level; NVENC "lossless" encodes raw frames the CBR/
- *                       CQP model cannot mirror, so the plugin keeps its
- *                       manual encoder, rate control and bitrate (warned).
+ *   rate control        bitrate-based modes (CBR, VBR, LA_CBR, …) become CBR
+ *                       at the configured bitrate (D14: the plugin has no
+ *                       VBR). CRF/CQP/ICQ/LDCQ and the quality modes NVENC
+ *                       CQVBR and AMD QVBR become CQP at the configured
+ *                       quality level: CQVBR reads "target_quality" and QVBR
+ *                       reads "cqp". OBS hides both bitrate rows and neither
+ *                       encoder uses the bitrate left in the profile. NVENC
+ *                       "lossless" encodes raw frames the CBR/CQP model
+ *                       cannot mirror, so the plugin keeps its manual encoder,
+ *                       rate control and bitrate (warned).
  *   audio               recording tracks come from the RecTracks mask (both
  *                       modes; an advanced-mode mask of 0 follows
  *                       AdvOut/TrackIndex as the mask, like OBS 33's legacy
@@ -40,6 +42,14 @@
  *                       without a raw options box reset the extra JSON. Simple
  *                       mode's x264Settings is a raw options string, not JSON,
  *                       so it is not inherited.
+ *   recording type      OBS 33 advanced recording can be a custom FFmpeg
+ *                       output (AdvOut/RecType "FFmpeg", AdvancedOutput.cpp
+ *                       :62-81) with its own FFVEncoder/FFVBitrate/FFABitrate/
+ *                       FFAudioMixes settings (:426-490), not RecEncoder,
+ *                       recordEncoder.json or RecTracks. The plugin cannot
+ *                       mirror it, so it keeps its own encoder, rate control,
+ *                       bitrate, audio tracks and audio bitrate and warns,
+ *                       like the simple-mode Lossless fallback.
  * License: GPL-2.0-or-later.
  */
 
@@ -55,6 +65,12 @@
 #include <string.h>
 
 #include "settings-source.h"
+
+/* Set by the quiet entry point around one synchronous UI-thread call. The
+ * macro keeps obs_log's "[plugin]" prefix, which blogva alone would drop. */
+static bool s_resolve_log = true;
+
+#define RESOLVE_LOG(...) do { if (s_resolve_log) obs_log(__VA_ARGS__); } while (0)
 
 /* OBS 33 saves the advanced encoder settings as two JSON documents in the
  * profile folder (frontend/utility/AdvancedOutput.cpp: GetDataFromJsonFile
@@ -131,10 +147,13 @@ static const char *simple_encoder_id(const char *sym)
 	return "obs_x264"; /* "x264", "x264_lowcpu" and unknown values */
 }
 
-/* advanced encoder JSON: quality-based rate controls, vs bitrate-based */
+/* CQVBR and QVBR are quality modes: OBS hides their bitrate row and the
+ * encoders use only the quality value (nvenc.c:375-378, texture-amf.cpp
+ * :1396-1417). */
 static bool rc_is_quality(const char *rc)
 {
-	return rc && (ci_equal(rc, "CQP") || ci_equal(rc, "CRF") || ci_equal(rc, "ICQ") || ci_equal(rc, "LDCQ"));
+	return rc && (ci_equal(rc, "CQP") || ci_equal(rc, "CRF") || ci_equal(rc, "ICQ") || ci_equal(rc, "LDCQ") ||
+		      ci_equal(rc, "CQVBR") || ci_equal(rc, "QVBR"));
 }
 
 /* NVENC's lossless rate control (obs-studio 33 plugins/obs-nvenc/
@@ -149,15 +168,9 @@ static bool rc_is_lossless(const char *rc)
 	return rc && ci_equal(rc, "lossless");
 }
 
-/* The encoder property that holds the quality level for a rate control: x264
- * "crf" (plugins/obs-x264/obs-x264.c:195), QSV "cqp" and "icq_quality"
- * (plugins/obs-qsv11/obs-qsv11.c:381, :388). The saved encoder JSON keeps
- * every key the user ever set (libobs obs-data.c:578 saves all user values,
- * and nothing removes the old key when the rate control changes), so a
- * profile that was CQP and is now ICQ still carries the stale "cqp": the
- * quality level has to be read from the key of the rate control actually in
- * the JSON, not from whichever key happens to be present. NULL for a rate
- * control this plugin has no level key for. */
+/* Level key per rate control: x264 "crf", QSV "cqp" or "icq_quality", LDCQ
+ * "ldcq", AMD QVBR "cqp", NVENC CQVBR "target_quality". The JSON keeps stale
+ * keys, so use the current control's key (texture-amf.cpp:1243, nvenc.c:375). */
 static const char *rc_quality_key(const char *rc)
 {
 	if (!rc || !*rc)
@@ -170,6 +183,10 @@ static const char *rc_quality_key(const char *rc)
 		return "icq_quality";
 	if (ci_equal(rc, "LDCQ"))
 		return "ldcq";
+	if (ci_equal(rc, "CQVBR"))
+		return "target_quality";
+	if (ci_equal(rc, "QVBR"))
+		return "cqp";
 	return NULL;
 }
 
@@ -187,7 +204,8 @@ static void apply_advanced_json(struct rr_config *cfg, obs_data_t *j)
 			/* a profile written by an older OBS or a plugin build that named the
 			 * key differently: fall back to the first quality value present */
 			if (want)
-				obs_log(LOG_WARNING,
+				RESOLVE_LOG(
+					LOG_WARNING,
 					"settings source: rate control '%s' has no '%s' value in the profile encoder "
 					"settings, inheriting the first quality level found instead",
 					rc, want);
@@ -200,13 +218,9 @@ static void apply_advanced_json(struct rr_config *cfg, obs_data_t *j)
 		if (q > 0)
 			cfg->cq_level = q;
 	} else {
-		/* Everything bitrate-based inherits as CBR at the JSON's bitrate
-		 * (D14: the plugin has no VBR). NVENC CQVBR belongs here even though
-		 * its UI hides the bitrate row (nvenc-properties.c:89-90): OBS feeds
-		 * that bitrate into the encoder's rate-control parameters anyway
-		 * (nvenc.c:357-358, :112-113) and CQVBR's target_quality is not a
-		 * QP constant quality could express. NVENC "lossless" never reaches
-		 * this branch (apply_advanced_encoder keeps the plugin values). */
+		/* Bitrate-based only. CQVBR and QVBR are quality modes
+		 * (rc_is_quality), and NVENC "lossless" keeps the plugin values in
+		 * apply_advanced_encoder. */
 		const int br = (int)obs_data_get_int(j, "bitrate");
 		cfg->rate_control = RR_RC_CBR;
 		if (br > 0)
@@ -230,7 +244,8 @@ static void apply_advanced_json(struct rr_config *cfg, obs_data_t *j)
 			set_extra(cfg, json);
 		} else {
 			set_extra(cfg, "{}");
-			obs_log(LOG_WARNING,
+			RESOLVE_LOG(
+				LOG_WARNING,
 				"settings source: the profile's x264 options are too long to inherit, keeping the extra "
 				"encoder settings empty");
 		}
@@ -252,11 +267,11 @@ static void apply_advanced_encoder(struct rr_config *cfg, const char *id, obs_da
 	if (j) {
 		const char *rc = obs_data_get_string(j, "rate_control");
 		if (rc_is_lossless(rc)) {
-			obs_log(LOG_WARNING,
-				"settings source: the encoder settings in %s use rate control '%s', which records "
-				"raw frames the replay buffer cannot mirror: keeping the plugin encoder, rate "
-				"control and bitrate",
-				json_name, rc);
+			RESOLVE_LOG(LOG_WARNING,
+				    "settings source: the encoder settings in %s use rate control '%s', which records "
+				    "raw frames the replay buffer cannot mirror: keeping the plugin encoder, rate "
+				    "control and bitrate",
+				    json_name, rc);
 			return;
 		}
 	}
@@ -268,9 +283,9 @@ static void apply_advanced_encoder(struct rr_config *cfg, const char *id, obs_da
 
 	if (!j) {
 		set_extra(cfg, "{}");
-		obs_log(LOG_WARNING,
-			"settings source: the profile has no %s, keeping the plugin rate control and bitrate",
-			json_name);
+		RESOLVE_LOG(LOG_WARNING,
+			    "settings source: the profile has no %s, keeping the plugin rate control and bitrate",
+			    json_name);
 		return;
 	}
 
@@ -339,10 +354,10 @@ static int streaming_audio_mask(config_t *pc, bool advanced)
 	if (service_allows_multi_track(&protocol)) {
 		const int multi = (int)config_get_uint(pc, "AdvOut", "StreamMultiTrackAudioMixes") & 0x3F;
 		if (multi) {
-			obs_log(LOG_INFO,
-				"settings source: service protocol '%s' carries multi-track streaming audio, "
-				"following the StreamMultiTrackAudioMixes mask 0x%02x",
-				protocol, multi);
+			RESOLVE_LOG(LOG_INFO,
+				    "settings source: service protocol '%s' carries multi-track streaming audio, "
+				    "following the StreamMultiTrackAudioMixes mask 0x%02x",
+				    protocol, multi);
 			return multi;
 		}
 		/* OBS would stream no audio with a 0 mask; keep the single-track fallback */
@@ -351,10 +366,10 @@ static int streaming_audio_mask(config_t *pc, bool advanced)
 	int idx = (int)config_get_uint(pc, "AdvOut", "TrackIndex");
 	if (idx < 1 || idx > 6)
 		idx = 1;
-	obs_log(LOG_INFO,
-		"settings source: service protocol '%s' does not carry multi-track streaming audio, "
-		"following AdvOut/TrackIndex (track %d)",
-		protocol ? protocol : "(none)", idx);
+	RESOLVE_LOG(LOG_INFO,
+		    "settings source: service protocol '%s' does not carry multi-track streaming audio, "
+		    "following AdvOut/TrackIndex (track %d)",
+		    protocol ? protocol : "(none)", idx);
 	return 1 << (idx - 1);
 }
 
@@ -376,10 +391,10 @@ static int recording_audio_mask(config_t *pc, bool advanced)
 		return mask;
 	if (advanced) {
 		const int legacy = (int)config_get_uint(pc, "AdvOut", "TrackIndex") & 0x3F;
-		obs_log(LOG_INFO,
-			"settings source: the recording has no RecTracks mask (legacy configuration), following "
-			"AdvOut/TrackIndex as the track mask 0x%02x like OBS",
-			legacy);
+		RESOLVE_LOG(LOG_INFO,
+			    "settings source: the recording has no RecTracks mask (legacy configuration), following "
+			    "AdvOut/TrackIndex as the track mask 0x%02x like OBS",
+			    legacy);
 		return legacy;
 	}
 	return 1;
@@ -419,9 +434,27 @@ static void resolve_streaming(struct rr_config *cfg, config_t *pc, const char *p
 	inherit_audio(cfg, pc, advanced, true);
 }
 
+/* OBS 33 uses an FFmpeg output instead of the recording encoder when
+ * AdvOut/RecType is "FFmpeg" (AdvancedOutput.cpp:62-81, :426-490), so
+ * RecEncoder, recordEncoder.json and RecTracks do not describe it. */
+static bool advanced_rec_type_is_ffmpeg(config_t *pc)
+{
+	const char *rec_type = config_get_string(pc, "AdvOut", "RecType");
+	return rec_type && ci_equal(rec_type, "FFmpeg");
+}
+
 static void resolve_recording(struct rr_config *cfg, config_t *pc, const char *profile_path, bool advanced)
 {
 	if (advanced) {
+		/* RecType "FFmpeg" is not an OBS encoder: keep the plugin values. */
+		if (advanced_rec_type_is_ffmpeg(pc)) {
+			RESOLVE_LOG(LOG_WARNING,
+				    "settings source: the recording type is 'FFmpeg', whose output settings the replay "
+				    "buffer cannot inherit: keeping the plugin encoder, rate control, bitrate, audio "
+				    "tracks and audio bitrate");
+			return;
+		}
+
 		const char *id = config_get_string(pc, "AdvOut", "RecEncoder");
 		if (!id || !*id || ci_equal(id, "none")) {
 			/* "same as stream" shares only the video encoder: OBS still feeds
@@ -429,9 +462,9 @@ static void resolve_recording(struct rr_config *cfg, config_t *pc, const char *p
 			 * encoders at Track<i>Bitrate (AdvancedOutput.cpp:348, :364-394,
 			 * :522-527), so only the video half follows the streaming
 			 * settings; the audio below comes from the recording settings. */
-			obs_log(LOG_INFO,
-				"settings source: the recording reuses the streaming video encoder, following the "
-				"streaming video settings only");
+			RESOLVE_LOG(LOG_INFO,
+				    "settings source: the recording reuses the streaming video encoder, following the "
+				    "streaming video settings only");
 			resolve_streaming_video(cfg, pc, profile_path, true);
 		} else {
 			obs_data_t *j = profile_json(profile_path, "recordEncoder");
@@ -442,17 +475,18 @@ static void resolve_recording(struct rr_config *cfg, config_t *pc, const char *p
 	} else {
 		const char *quality = config_get_string(pc, "SimpleOutput", "RecQuality");
 		if (quality && strcmp(quality, "Stream") == 0) {
-			obs_log(LOG_INFO, "settings source: the recording quality is 'same as stream', following the "
-					  "streaming settings");
+			RESOLVE_LOG(LOG_INFO,
+				    "settings source: the recording quality is 'same as stream', following the "
+				    "streaming settings");
 			resolve_streaming(cfg, pc, profile_path, false);
 			return;
 		}
 		if (quality && strcmp(quality, "Lossless") == 0) {
 			/* lossless records raw frames through an FFmpeg output the buffer
 			 * cannot mirror: fall back to the plugin's automatic choice */
-			obs_log(LOG_WARNING,
-				"settings source: recording quality 'Lossless' cannot be used by the replay "
-				"buffer, falling back to the automatic encoder and plugin bitrate");
+			RESOLVE_LOG(LOG_WARNING,
+				    "settings source: recording quality 'Lossless' cannot be used by the replay "
+				    "buffer, falling back to the automatic encoder and plugin bitrate");
 			cfg->video_encoder[0] = 0;
 			cfg->rate_control = RR_RC_CBR;
 			cfg->bitrate_kbps = 30000;
@@ -472,14 +506,15 @@ static void resolve_recording(struct rr_config *cfg, config_t *pc, const char *p
 	inherit_audio(cfg, pc, advanced, false);
 }
 
-void rr_settings_resolve_source(struct rr_config *cfg)
+static void resolve_source(struct rr_config *cfg)
 {
 	if (cfg->settings_source == RR_SOURCE_MANUAL)
 		return;
 
 	config_t *pc = obs_frontend_get_profile_config();
 	if (!pc) {
-		obs_log(LOG_WARNING, "settings source: the OBS profile config is unavailable, using the plugin values");
+		RESOLVE_LOG(LOG_WARNING,
+			    "settings source: the OBS profile config is unavailable, using the plugin values");
 		return;
 	}
 
@@ -505,8 +540,23 @@ void rr_settings_resolve_source(struct rr_config *cfg)
 		snprintf(video_desc, sizeof(video_desc), "CQP quality %d", cfg->cq_level);
 	else
 		snprintf(video_desc, sizeof(video_desc), "CBR %d kbps", cfg->bitrate_kbps);
-	obs_log(LOG_INFO, "settings source: %s settings (%s output): encoder %s, %s, audio tracks 0x%02x at %d kbps",
-		cfg->settings_source == RR_SOURCE_STREAMING ? "streaming" : "recording",
-		advanced ? "advanced" : "simple", cfg->video_encoder[0] ? cfg->video_encoder : "automatic", video_desc,
-		cfg->audio_tracks, cfg->audio_bitrate_kbps);
+	RESOLVE_LOG(LOG_INFO,
+		    "settings source: %s settings (%s output): encoder %s, %s, audio tracks 0x%02x at %d kbps",
+		    cfg->settings_source == RR_SOURCE_STREAMING ? "streaming" : "recording",
+		    advanced ? "advanced" : "simple", cfg->video_encoder[0] ? cfg->video_encoder : "automatic",
+		    video_desc, cfg->audio_tracks, cfg->audio_bitrate_kbps);
+}
+
+void rr_settings_resolve_source(struct rr_config *cfg)
+{
+	resolve_source(cfg);
+}
+
+void rr_settings_resolve_source_quiet(struct rr_config *cfg)
+{
+	const bool prev = s_resolve_log;
+
+	s_resolve_log = false;
+	resolve_source(cfg);
+	s_resolve_log = prev;
 }

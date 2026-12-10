@@ -59,6 +59,33 @@ bool rr_window_select(const rr_ledger_t *l, uint64_t window_end_ns, int window_s
 	return true;
 }
 
+uint64_t rr_window_last_closed_end(const rr_ledger_t *l)
+{
+	if (!l)
+		return 0;
+
+	uint64_t end = 0;
+	const size_t n = rr_ledger_count(l);
+	for (size_t i = 0; i < n; i++) {
+		struct rr_segment_info seg;
+		if (!rr_ledger_get(l, i, &seg))
+			continue;
+		if (seg.closed && seg.end_ns > end)
+			end = seg.end_ns;
+	}
+	return end;
+}
+
+bool rr_window_saveable(const rr_ledger_t *l, int window_sec, uint64_t last_save_end_ns, int max_segs)
+{
+	const uint64_t end = rr_window_last_closed_end(l);
+	if (end == 0)
+		return false;
+
+	struct rr_window w;
+	return rr_window_select(l, end, window_sec, last_save_end_ns, &w) && w.count > 0 && w.count <= max_segs;
+}
+
 uint64_t rr_window_saved_end(const rr_ledger_t *l, const struct rr_window *w, int skipped_tail)
 {
 	if (w->count < 1)

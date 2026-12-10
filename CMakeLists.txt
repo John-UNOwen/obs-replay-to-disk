@@ -22,6 +22,7 @@ target_sources(
   PRIVATE
     src/core/ledger.c
     src/core/paths.c
+    src/core/recording-path.c
     src/core/settings-clamp.c
     src/core/space.c
     src/core/window.c
@@ -63,6 +64,7 @@ if(ENABLE_QT)
       src/ui/status-dock.cpp
       src/ui/status-dock.hpp
       src/ui/status-util.hpp
+      src/ui/ui-notify.cpp
   )
 endif()
 

@@ -16,6 +16,7 @@
 #include <obs-frontend-api.h>
 #include <obs-module.h>
 
+#include <QPointer>
 #include <QPushButton>
 #include <QTimer>
 #include <QWidget>
@@ -26,7 +27,9 @@
 struct gate_slot {
 	const char *name;
 	bool (*running)(void);
-	QPushButton *button = nullptr;
+	/* QPointer: OBS deletes the main window and these buttons before libobs
+	 * unloads the module, so the cache must not dangle. */
+	QPointer<QPushButton> button;
 };
 
 static gate_slot g_slots[] = {
@@ -45,12 +48,12 @@ static QWidget *main_window(void)
 
 static QPushButton *find_button(gate_slot &slot)
 {
-	if (!slot.button) {
+	if (slot.button.isNull()) {
 		QWidget *win = main_window();
 		if (win)
 			slot.button = win->findChild<QPushButton *>(QString::fromLatin1(slot.name));
 	}
-	return slot.button;
+	return slot.button.data();
 }
 
 static void poll_gate(void)
@@ -91,17 +94,17 @@ extern "C" void rr_outputs_gate_uninstall(void)
 	delete g_timer;
 	g_timer = nullptr;
 
-	/* Re-enable anything left disabled and drop the widget pointers: OBS
-	 * expects its buttons live after the module is gone, and the cached
-	 * pointers must not outlive the module to survive a plugin reload. */
+	/* Re-enable what is left disabled: OBS wants live buttons after the
+	 * module is gone. OBSBasic queues the main window's deletion before
+	 * libobs unloads the module, so a dead button is null here and skipped. */
 	if (g_gating) {
 		for (gate_slot &slot : g_slots) {
-			if (slot.button)
-				slot.button->setEnabled(true);
+			if (QPushButton *button = slot.button.data())
+				button->setEnabled(true);
 		}
 	}
 	for (gate_slot &slot : g_slots)
-		slot.button = nullptr;
+		slot.button.clear();
 	g_gating = false;
 }
 

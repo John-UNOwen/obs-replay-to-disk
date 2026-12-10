@@ -84,7 +84,11 @@ void ReplayToDiskDock::refresh()
 
 	QStringList lines = rr_status_lines(st);
 	if (!m_flash.isEmpty()) {
-		if (QDateTime::currentMSecsSinceEpoch() >= m_flash_until)
+		/* A refusal only makes sense while the buffer is off: a later start
+		 * clears the line instead of holding a stale error for 8 s. */
+		if (st.state != RR_STATE_OFF)
+			m_flash.clear();
+		else if (QDateTime::currentMSecsSinceEpoch() >= m_flash_until)
 			m_flash.clear();
 		else
 			lines.prepend(m_flash);
@@ -93,7 +97,7 @@ void ReplayToDiskDock::refresh()
 
 	const bool off = (st.state == RR_STATE_OFF);
 	m_startStop->setText(off ? rr_qtext("Button.Start") : rr_qtext("Button.Stop"));
-	m_save->setEnabled(st.state == RR_STATE_BUFFERING);
+	m_save->setEnabled(rr_save_available(st));
 }
 
 /* ------------------------------------------------------------- registration */

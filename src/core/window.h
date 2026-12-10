@@ -26,6 +26,15 @@ struct rr_window {
 bool rr_window_select(const rr_ledger_t *l, uint64_t window_end_ns, int window_sec, uint64_t last_save_end_ns,
 		      struct rr_window *out);
 
+/* End of the newest segment that has actually closed, or 0 when none has (the
+ * first segment is still being written). */
+uint64_t rr_window_last_closed_end(const rr_ledger_t *l);
+
+/* True when a SAVE requested now would select a run: a closed segment exists
+ * and rr_window_select accepts it within max_segs. The UI gates its Save
+ * button on this decision, and the engine's refusal message matches it. */
+bool rr_window_saveable(const rr_ledger_t *l, int window_sec, uint64_t last_save_end_ns, int max_segs);
+
 /* End of the footage a successful save actually wrote, for the since-last-save
  * bookkeeping (5.6 step 8). It is the end of the last segment written — the
  * last of the selected range, its predecessor when rr_remux reported

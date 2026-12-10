@@ -23,7 +23,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * All UI-thread work (obs_frontend_*, folder resolution) happens here before
  * rr_engine_start; the worker never calls obs_frontend_*. The self-test
  * watchdog thread likewise never touches libobs objects or the watcher: it
- * hands those operations to OBS_TASK_UI tasks and waits on events.
+ * hands those operations to OBS_TASK_UI tasks and waits on events. Once OBS
+ * begins to shut down those tasks are gated off (g_st_ui_stopped). The Qt loop
+ * can dispatch one after obs_shutdown, so it must touch nothing then.
  */
 
 #include <obs-module.h>
@@ -42,6 +44,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <string.h>
 #include <sys/stat.h>
 
+#include "core/recording-path.h"
 #include "plugin/engine.h"
 #include "plugin/ffmpeg-load.h"
 #include "plugin/plugin-ui.h"
@@ -98,9 +101,9 @@ static void on_save_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, b
 		rr_engine_save();
 }
 
-/* Toggle: when off (or after an error, which returns the state to OFF),
- * start from a snapshot of the current settings whose folders are resolved
- * here on the UI thread (rr_plugin_start); otherwise stop. */
+/* Toggle: OFF starts from a snapshot whose folders are resolved here on the UI
+ * thread, anything else stops. A refused start is reported by the dialog or
+ * the tray, because OBS adds the dock hidden. */
 static void on_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	UNUSED_PARAMETER(data);
@@ -111,10 +114,15 @@ static void on_toggle_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey,
 
 	struct rr_status st;
 	rr_engine_get_status(&st);
-	if (st.state == RR_STATE_OFF)
-		rr_plugin_start();
-	else
+	if (st.state == RR_STATE_OFF) {
+		if (rr_plugin_start() == RR_START_REFUSED_RECORDING) {
+#ifdef RR_UI
+			rr_ui_start_refused(obs_module_text("Start.RecordingBlocked"));
+#endif
+		}
+	} else {
 		rr_plugin_stop();
+	}
 }
 
 /* Snippet 8.3 (adjusted): OBS saves hotkey bindings but does not load them for
@@ -149,23 +157,25 @@ static void load_hotkeys(void)
 
 /* OBS 33 has no obs_frontend_get_recording_directory() (wp1-findings:
  * removed from the frontend API), so the recording folder comes from the
- * profile config. */
+ * profile config, with the same mode/key order as OBS's GetCurrentOutputPath. */
 static void resolve_recording_dir(char *out, size_t out_sz)
 {
-	out[0] = 0;
+	char fallback[RR_PATHLEN];
+	fallback[0] = 0;
+	const char *up = getenv("USERPROFILE");
+	if (up && *up)
+		snprintf(fallback, sizeof(fallback), "%s\\Videos", up);
+
 	config_t *pc = obs_frontend_get_profile_config();
 	if (pc) {
-		const char *p = config_get_string(pc, "Output", "RecFilePath"); /* advanced mode */
-		if (!p || !*p)
-			p = config_get_string(pc, "SimpleOutput", "FilePath"); /* simple mode */
-		if (p && *p)
-			snprintf(out, out_sz, "%s", p);
+		rr_obs_recording_dir(config_get_string(pc, "Output", "Mode"),
+				     config_get_string(pc, "AdvOut", "RecType"),
+				     config_get_string(pc, "AdvOut", "RecFilePath"),
+				     config_get_string(pc, "AdvOut", "FFFilePath"),
+				     config_get_string(pc, "SimpleOutput", "FilePath"), fallback, out, out_sz);
+		return;
 	}
-	if (!out[0]) { /* last fallback: the user's Videos folder */
-		const char *up = getenv("USERPROFILE");
-		if (up && *up)
-			snprintf(out, out_sz, "%s\\Videos", up);
-	}
+	snprintf(out, out_sz, "%s", fallback);
 }
 
 /* UI thread only. Empty dirs mean "the OBS recording path" (5.8, D12): the
@@ -181,8 +191,8 @@ static void resolve_dirs(struct rr_config *cfg)
 /* --------------------------------------------- start gate (owner 2026-11-15) */
 
 /* The buffer never starts while OBS is recording: both write video files with
- * the same encoder. The refusal says where it is visible (the status dock),
- * not only in the log. UI thread. */
+ * the same encoder. The caller reports the refusal where the user acted. UI
+ * thread. */
 static bool recording_blocks_start(void)
 {
 	if (!obs_frontend_recording_active())
@@ -245,6 +255,9 @@ static void selftest_attach_media(const char *media)
 	obs_log(LOG_INFO, "selftest: media on channel 6: %s", media);
 }
 
+/* UI thread only. The frontend handlers call this on OBS exit, and the
+ * buffer/save watchdog's run-end call goes through watch_ui_task: two threads
+ * could both pass the NULL check and release one refcount twice. */
 static void selftest_detach_media(void)
 {
 	if (!g_st_media)
@@ -254,9 +267,14 @@ static void selftest_detach_media(void)
 	g_st_media = NULL;
 }
 
-/* Watchdog: let the buffer run RR_SELFTEST_RUN seconds, firing any scheduled
- * SAVE at its time (save mode, 7.2), then stop the buffer, then log
- * "selftest finished" and keep OBS alive for the harness to close. */
+/* Defined with the watchdog handoff below. The buffer/save worker uses it for
+ * its run-end media detach, and watch_ui_task handles the request. */
+static bool watch_run_ui_task(long req, DWORD timeout_ms);
+#define RR_ST_REQ_DETACH_MEDIA 11
+
+/* Watchdog: run the buffer for RR_SELFTEST_RUN seconds, fire any scheduled
+ * SAVE (save mode, 7.2), stop it, log "selftest finished", and keep OBS alive
+ * for the caller to close. A run that never reaches BUFFERING fails. */
 static DWORD WINAPI selftest_worker(LPVOID arg)
 {
 	const uint64_t run_ns = (uint64_t)(uintptr_t)arg * 1000000000ull;
@@ -264,10 +282,17 @@ static DWORD WINAPI selftest_worker(LPVOID arg)
 	 * on hardware takes seconds (wp1-findings), and RR_SELFTEST_SAVES
 	 * should mean seconds into buffered video, not into OBS loading. */
 	const uint64_t gate_deadline = os_gettime_ns() + 60ull * 1000000000ull;
+	bool buffering = false;
+	struct rr_status gate = {0};
 	for (;;) {
-		struct rr_status gate;
 		rr_engine_get_status(&gate);
-		if (gate.state == RR_STATE_BUFFERING || g_st_stop || os_gettime_ns() >= gate_deadline)
+		if (gate.state == RR_STATE_BUFFERING) {
+			buffering = true;
+			break;
+		}
+		/* A failed start publishes OFF with its reason in last_error and
+		 * never becomes BUFFERING later, so do not burn the full minute. */
+		if (g_st_stop || (gate.state == RR_STATE_OFF && gate.last_error[0]) || os_gettime_ns() >= gate_deadline)
 			break;
 		os_sleep_ms(50);
 	}
@@ -278,7 +303,7 @@ static DWORD WINAPI selftest_worker(LPVOID arg)
 	char reason[192] = "";
 	bool ok = true;
 
-	while (!g_st_stop && (os_gettime_ns() - start) < run_ns) {
+	while (buffering && !g_st_stop && (os_gettime_ns() - start) < run_ns) {
 		const double elapsed = (double)(os_gettime_ns() - start) / 1e9;
 
 		for (int i = 0; i < g_st_save_count; i++) {
@@ -294,33 +319,70 @@ static DWORD WINAPI selftest_worker(LPVOID arg)
 			struct rr_status st;
 			rr_engine_get_status(&st);
 			obs_log(LOG_INFO,
-				"selftest: t=%.0fs state=%d buffered=%.1fs bytes=%lld total_frames=%u lagged=%u",
+				"selftest: t=%.0fs state=%d buffered=%.1fs bytes=%lld total_frames=%u lagged=%u "
+				"last_error='%s'",
 				elapsed, st.state, st.buffered_sec, (long long)st.buffer_bytes, obs_get_total_frames(),
-				obs_get_lagged_frames());
+				obs_get_lagged_frames(), st.last_error);
 			next_stat += 10ull * 1000000000ull;
+			if (st.state == RR_STATE_OFF) {
+				/* The output died (or the start failed after the gate):
+				 * no later event brings the session back. */
+				ok = false;
+				snprintf(reason, sizeof(reason), "the buffer stopped unexpectedly: %s",
+					 st.last_error[0] ? st.last_error : "no error reported");
+				break;
+			}
 		}
 		os_sleep_ms(100);
 	}
 
-	if (g_st_stop) {
+	if (!buffering) {
+		ok = false;
+		if (g_st_stop)
+			snprintf(reason, sizeof(reason), "interrupted (OBS exit)");
+		else if (gate.state == RR_STATE_OFF && gate.last_error[0])
+			snprintf(reason, sizeof(reason), "the buffer did not start: %s", gate.last_error);
+		else
+			snprintf(reason, sizeof(reason), "the buffer did not reach BUFFERING within 60 s");
+		/* A start still in flight can reach BUFFERING after the run gave
+		 * up: stop it so a failed selftest leaves nothing running. */
+		if (!g_st_stop)
+			rr_engine_stop();
+	} else if (g_st_stop) {
 		ok = false;
 		snprintf(reason, sizeof(reason), "interrupted (OBS exit)");
-	} else {
-		rr_engine_stop();
-		if (rr_engine_wait_off(15000)) {
-			snprintf(reason, sizeof(reason), "buffer ran %us", (unsigned)(run_ns / 1000000000ull));
-		} else {
+	} else if (ok) {
+		/* Sample before the stop request: an engine that is already OFF
+		 * here died mid-run, and rr_engine_wait_off would otherwise
+		 * report that no-op stop as a success. */
+		struct rr_status pre;
+		rr_engine_get_status(&pre);
+		if (pre.state == RR_STATE_OFF) {
 			ok = false;
-			snprintf(reason, sizeof(reason), "the buffer did not stop within 15 s");
+			snprintf(reason, sizeof(reason), "the buffer stopped unexpectedly: %s",
+				 pre.last_error[0] ? pre.last_error : "no error reported");
+		} else {
+			rr_engine_stop();
+			if (rr_engine_wait_off(15000)) {
+				snprintf(reason, sizeof(reason), "buffer ran %us", (unsigned)(run_ns / 1000000000ull));
+			} else {
+				ok = false;
+				snprintf(reason, sizeof(reason), "the buffer did not stop within 15 s");
+			}
 		}
 	}
 
 	struct rr_status st;
 	rr_engine_get_status(&st);
-	obs_log(LOG_INFO, "selftest: final state=%d buffered=%.1fs bytes=%lld total_frames=%u lagged=%u", st.state,
-		st.buffered_sec, (long long)st.buffer_bytes, obs_get_total_frames(), obs_get_lagged_frames());
+	obs_log(LOG_INFO,
+		"selftest: final state=%d buffered=%.1fs bytes=%lld total_frames=%u lagged=%u last_error='%s'",
+		st.state, st.buffered_sec, (long long)st.buffer_bytes, obs_get_total_frames(), obs_get_lagged_frames(),
+		st.last_error);
 
-	selftest_detach_media();
+	/* Same UI handoff as the watch tasks: the EXIT handler detaches this
+	 * source too, and two threads releasing one refcount is a double free. */
+	if (!watch_run_ui_task(RR_ST_REQ_DETACH_MEDIA, 8000))
+		obs_log(LOG_WARNING, "selftest: media detach task not confirmed (OBS exiting?)");
 
 	obs_log(LOG_INFO, "selftest finished: %s %s", ok ? "ok" : "failed", reason);
 	return 0;
@@ -345,6 +407,9 @@ static int selftest_parse_saves(const char *list)
 
 /* Schedule (t = seconds since OBS finished loading, buffer starts via the
  * watcher, never via rr_engine_start here):
+ *  arm   grouped-capture probe: a capture inside a group must be listed as
+ *        Scene/Group/Name and resolve for follow (private probe scene, the
+ *        live collection is not touched)
  *   3 s  spawn the foreground app                       -> rising-edge
  *        autostart + follow retarget expected
  *  12 s  check the buffer started; check the pinned capture source now
@@ -377,6 +442,7 @@ struct watch_procs {
 	PROCESS_INFORMATION app;    /* the foreground app (spawned at t=3) */
 	PROCESS_INFORMATION hidden; /* the windowless app (spawned at t=15) */
 	obs_source_t *src;          /* own ref, pinned into the watcher */
+	bool ok_group;              /* grouped capture listed and resolved at arm time */
 	bool ok_autostart;
 	bool ok_follow;
 	bool ok_follow_retry; /* re-followed on its own after delete + re-add */
@@ -460,25 +526,29 @@ static void spawn_foreground(const wchar_t *exe, PROCESS_INFORMATION *pi)
 	obs_log(LOG_WARNING, "selftest: spawn failed (err %lu)", GetLastError());
 }
 
-/* ------------------------------------------------------ watchdog ↔ UI handoff
+/* ------------------------------------------------------ watchdog to UI handoff
  *
  * The watchdog thread must not call libobs or touch the watcher: both are
- * UI-thread state. The operations the watch and gate schedules need — reading
+ * UI-thread state. The operations the watch and gate schedules need (reading
  * the pinned source's "window" setting, the final unpin + release, driving
- * OBS's own recording, and probing the OBS buttons — run as
+ * OBS's own recording, probing the OBS buttons, and the buffer/save run-end
+ * media detach) run as
  * obs_queue_task(OBS_TASK_UI, ...) tasks (OBSApp's ui_task_handler queues
  * them onto the Qt event loop, frontend/OBSApp.cpp), which is exactly where
  * the 2 s QTimer already mutates the same source (obs-data.c has no lock, so
- * a settings read here would race obs_source_update; a second thread in
- * rr_process_watch_pin_source could double-release the weak cache — its
+ * a settings read here would race obs_source_update, and a second thread in
+ * rr_process_watch_pin_source could double-release the weak cache because its
  * release-then-null is not atomic). Each task ends with SetEvent and the
- * worker waits on that event bounded. If OBS is closing meanwhile the Qt
- * loop stops taking work, so the worker skips the task on g_st_stop and the
- * UI-thread handlers below release the source instead — SCRIPTING_SHUTDOWN
- * fires inside Shutdown() right before ClearSceneData, whose orphan check
- * enumerates every still-refcounted source (frontend/widgets/OBSBasic.cpp,
- * OBSBasic_SceneCollections.cpp). Exactly one task is in flight; the
- * schedule is strictly sequential. */
+ * worker waits on that event bounded. If OBS is closing meanwhile the worker
+ * stops waiting on g_st_stop and the UI-thread handlers below release the
+ * source instead. The task can already be on the Qt loop at that point, and
+ * the loop dispatches it after obs_shutdown, so the shutdown gate
+ * (g_st_ui_stopped) turns it into a no-op. SCRIPTING_SHUTDOWN fires inside
+ * Shutdown() right before ClearSceneData, whose orphan check enumerates every
+ * still-refcounted source (frontend/widgets/OBSBasic.cpp,
+ * OBSBasic_SceneCollections.cpp). Exactly one task is in flight, and the
+ * schedule is strictly sequential.
+ */
 #define RR_WATCH_REQ_WINDOW 1 /* copy the source's window setting into g_watch_window */
 #define RR_WATCH_REQ_RELEASE 2 /* restore the live settings, then unpin + release the pinned test source */
 #define RR_WATCH_REQ_KILL 3   /* release the test source's strong ref, keeping the watcher pin */
@@ -490,13 +560,24 @@ static void spawn_foreground(const wchar_t *exe, PROCESS_INFORMATION *pi)
 #define RR_GATE_REQ_TRY_START 8 /* rr_plugin_start, the refusal case and the allowed case */
 #define RR_GATE_REQ_PROBE 9    /* the three OBS buttons' enabled states into g_gate_probe */
 #define RR_GATE_REQ_RESTORE 10 /* put the pre-test settings back */
+/* Request 11 (the buffer/save media detach) is defined above the buffer/save
+ * worker, which posts it. */
 /* Manual reset, created at selftest_start and never closed: a task the worker
  * abandoned can still SetEvent, and closing a handle a queued task holds
  * risks hitting a recycled one; process teardown reclaims it. */
 static HANDLE g_watch_evt;
 static volatile LONG g_watch_req;
+/* Set before the EXIT detach and in obs_module_unload. A task posted just
+ * before can still be dispatched after obs_shutdown, so watch_ui_task checks
+ * this first and returns. libobs keeps the module mapped (obs-module.c). */
+static volatile LONG g_st_ui_stopped;
+/* True while on_frontend_event is in OBS's callback list. The EXIT handler and
+ * obs_module_unload both clear it together with the remove call, so neither
+ * calls the API after OBS dropped its callbacks. UI thread only. */
+static bool g_frontend_event_hooked;
 static char g_watch_window[2048]; /* UI task writes, worker reads only after the event */
 static bool g_gate_rec_active;    /* gate selftest: recording_active result, UI task writes */
+static int g_gate_start_result;   /* gate selftest: rr_plugin_start result, UI task writes */
 static bool g_gate_probe[3];      /* gate selftest: stream/record/replay button enabled states */
 static bool g_gate_probe_ok;      /* gate selftest: the probe found all three OBS widgets */
 
@@ -546,6 +627,13 @@ static void restore_gate_settings_ui(void)
 static void watch_ui_task(void *param) /* runs on the UI thread */
 {
 	UNUSED_PARAMETER(param);
+
+	/* OBS started to shut down after this task was queued: it runs with
+	 * libobs already gone, so it must not touch anything, not even signal
+	 * (the waiting worker checks the same gate and gives up). */
+	if (g_st_ui_stopped)
+		return;
+
 	switch (InterlockedCompareExchange(&g_watch_req, 0, 0)) {
 	case RR_WATCH_REQ_RELEASE:
 		/* Restore first: from here the watcher reads the live settings again and
@@ -588,7 +676,15 @@ static void watch_ui_task(void *param) /* runs on the UI thread */
 		g_gate_rec_active = obs_frontend_recording_active();
 		break;
 	case RR_GATE_REQ_TRY_START:
-		rr_plugin_start();
+		g_gate_start_result = (int)rr_plugin_start();
+#ifdef RR_UI
+		/* The report path the hotkey uses, so a gate run exercises it in
+		 * OBS (the dialog is closed there, so this goes to the tray). */
+		if (g_gate_start_result == RR_START_REFUSED_RECORDING) {
+			rr_ui_start_refused(obs_module_text("Start.RecordingBlocked"));
+			obs_log(LOG_INFO, "selftest: gate refused start reported where the user acts");
+		}
+#endif
 		break;
 	case RR_GATE_REQ_PROBE:
 #ifdef RR_UI
@@ -599,6 +695,12 @@ static void watch_ui_task(void *param) /* runs on the UI thread */
 		break;
 	case RR_GATE_REQ_RESTORE:
 		restore_gate_settings_ui();
+		break;
+	case RR_ST_REQ_DETACH_MEDIA:
+		/* The EXIT handler calls the same function on this thread. A call
+		 * from the worker could pass the NULL check at the same time and
+		 * release the source's refcount twice. */
+		selftest_detach_media();
 		break;
 	default: /* RR_WATCH_REQ_WINDOW */
 		g_watch_window[0] = 0;
@@ -615,25 +717,26 @@ static void watch_ui_task(void *param) /* runs on the UI thread */
 
 /* Queue one task on the UI thread and wait for it bounded. False means the
  * worker must not read the result: OBS is closing (the UI handlers do the
- * release), or the UI never answered and the task may still run later — the
- * tasks are idempotent and NULL-guarded, so a later pass is harmless. */
+ * release), or the UI never answered and the task may still run later. A
+ * later pass is harmless because every task is idempotent and NULL-guarded,
+ * and after the shutdown gate it only checks the gate and returns. */
 static bool watch_run_ui_task(long req, DWORD timeout_ms)
 {
-	if (g_st_stop || !g_watch_evt)
+	if (g_st_stop || g_st_ui_stopped || !g_watch_evt)
 		return false;
 	ResetEvent(g_watch_evt);
 	InterlockedExchange(&g_watch_req, req);
 	obs_queue_task(OBS_TASK_UI, watch_ui_task, NULL, false);
 
 	/* Bounded wait, polled: when OBS closes the Qt loop stops serving the
-	 * task, and g_st_stop lets the watchdog leave now — the UI-thread
-	 * handlers already did (or will do) the release. The abandoned task may
-	 * still run later: it only touches UI-thread state idempotently. */
+	 * task, and g_st_stop or the shutdown gate lets the watchdog leave now.
+	 * The UI-thread handlers already did (or will do) the release. A task
+	 * abandoned this way is gated in watch_ui_task and touches nothing. */
 	const ULONGLONG deadline = GetTickCount64() + timeout_ms;
 	for (;;) {
 		if (WaitForSingleObject(g_watch_evt, 100) == WAIT_OBJECT_0)
 			return true;
-		if (g_st_stop || GetTickCount64() >= deadline)
+		if (g_st_stop || g_st_ui_stopped || GetTickCount64() >= deadline)
 			return false;
 	}
 }
@@ -753,13 +856,13 @@ static DWORD WINAPI selftest_watch_worker(LPVOID arg)
 		os_sleep_ms(100);
 	}
 
-	const bool ok = g_st_watch.ok_autostart && g_st_watch.ok_follow && g_st_watch.ok_follow_retry &&
-			g_st_watch.ok_background && g_st_watch.ok_kept_running;
+	const bool ok = g_st_watch.ok_group && g_st_watch.ok_autostart && g_st_watch.ok_follow &&
+			g_st_watch.ok_follow_retry && g_st_watch.ok_background && g_st_watch.ok_kept_running;
 	obs_log(LOG_INFO,
-		"selftest: watch summary autostart=%d follow=%d follow-retry=%d background-away=%d "
+		"selftest: watch summary group=%d autostart=%d follow=%d follow-retry=%d background-away=%d "
 		"kept-running-after-exit=%d",
-		g_st_watch.ok_autostart, g_st_watch.ok_follow, g_st_watch.ok_follow_retry, g_st_watch.ok_background,
-		g_st_watch.ok_kept_running);
+		g_st_watch.ok_group, g_st_watch.ok_autostart, g_st_watch.ok_follow, g_st_watch.ok_follow_retry,
+		g_st_watch.ok_background, g_st_watch.ok_kept_running);
 
 	/* Last use of the children's process handles: terminate, then close them
 	 * (their thread handles were closed at spawn). NULL after closing so a
@@ -785,8 +888,8 @@ static DWORD WINAPI selftest_watch_worker(LPVOID arg)
 	rr_engine_stop();
 	rr_engine_wait_off(15000);
 	obs_log(LOG_INFO,
-		"selftest finished: %s watch mode (foreground app start+follow, delete/re-add re-follows, "
-		"background app ignored, start-only honored)",
+		"selftest finished: %s watch mode (grouped capture listed+follow-resolved, foreground app "
+		"start+follow, delete/re-add re-follows, background app ignored, start-only honored)",
 		ok ? "ok" : "failed");
 	return 0;
 }
@@ -794,8 +897,11 @@ static DWORD WINAPI selftest_watch_worker(LPVOID arg)
 /* RR_SELFTEST=gate schedule (t = seconds since OBS finished loading):
  *   3 s  start an OBS recording
  *   7 s  confirm the recording is active
- *   8 s  rr_plugin_start must refuse (state stays OFF while recording)
+ *   8 s  rr_plugin_start must report the recording refusal (state stays OFF)
  *  11 s  stop the OBS recording
+ *  12 s  rr_engine_save while the buffer is off: the request must be refused
+ *        with feedback (Last error + beep), not only logged
+ *  13 s  state OFF and last_error says the buffer is not running
  *  14 s  rr_plugin_start must start the buffer
  *  17 s  buffer buffering, and all three OBS buttons disabled
  *  19 s  stop the buffer
@@ -806,8 +912,9 @@ static DWORD WINAPI selftest_gate_worker(LPVOID arg)
 {
 	const uint64_t start = os_gettime_ns();
 	const double until = (double)(uintptr_t)arg;
-	bool done[8] = {false, false, false, false, false, false, false, false};
-	bool ok_rec_start = false, ok_refused = false, ok_buf = false, ok_buttons_off = false, ok_buttons_on = false;
+	bool done[10] = {false, false, false, false, false, false, false, false, false, false};
+	bool ok_rec_start = false, ok_refused = false, ok_save_refused = false, ok_buf = false, ok_buttons_off = false,
+	     ok_buttons_on = false;
 
 	for (;;) {
 		const double t = (double)(os_gettime_ns() - start) / 1e9;
@@ -836,15 +943,29 @@ static DWORD WINAPI selftest_gate_worker(LPVOID arg)
 			done[3] = true;
 			struct rr_status st;
 			rr_engine_get_status(&st);
-			ok_refused = ok_rec_start && st.state == RR_STATE_OFF;
-			obs_log(LOG_INFO, "selftest: gate check refused-while-recording %s (state=%d)",
-				ok_refused ? "ok" : "FAIL", st.state);
+			ok_refused = ok_rec_start && st.state == RR_STATE_OFF &&
+				     g_gate_start_result == RR_START_REFUSED_RECORDING;
+			obs_log(LOG_INFO, "selftest: gate check refused-while-recording %s (state=%d result=%d)",
+				ok_refused ? "ok" : "FAIL", st.state, g_gate_start_result);
 		}
 		if (!done[4] && t >= 11.0) {
 			done[4] = true;
 			if (!watch_run_ui_task(RR_GATE_REQ_REC_OFF, 5000))
 				break;
 			obs_log(LOG_INFO, "selftest: gate OBS recording stop requested");
+		}
+		if (!done[8] && t >= 12.0) {
+			done[8] = true;
+			rr_engine_save(); /* the worker refuses it: the buffer is off */
+			obs_log(LOG_INFO, "selftest: gate save requested while the buffer is off");
+		}
+		if (!done[9] && t >= 13.0) {
+			done[9] = true;
+			struct rr_status st;
+			rr_engine_get_status(&st);
+			ok_save_refused = st.state == RR_STATE_OFF && strstr(st.last_error, "not running") != NULL;
+			obs_log(LOG_INFO, "selftest: gate check save-refused-while-off %s (state=%d last_error='%s')",
+				ok_save_refused ? "ok" : "FAIL", st.state, st.last_error);
 		}
 		if (!done[5] && t >= 14.0) {
 			done[5] = true;
@@ -856,8 +977,8 @@ static DWORD WINAPI selftest_gate_worker(LPVOID arg)
 			struct rr_status st;
 			rr_engine_get_status(&st);
 			ok_buf = st.state != RR_STATE_OFF;
-			obs_log(LOG_INFO, "selftest: gate check buffer-started %s (state=%d)", ok_buf ? "ok" : "FAIL",
-				st.state);
+			obs_log(LOG_INFO, "selftest: gate check buffer-started %s (state=%d result=%d)",
+				ok_buf ? "ok" : "FAIL", st.state, g_gate_start_result);
 			if (!watch_run_ui_task(RR_GATE_REQ_PROBE, 5000))
 				break;
 			ok_buttons_off = g_gate_probe_ok && !g_gate_probe[0] && !g_gate_probe[1] && !g_gate_probe[2];
@@ -887,11 +1008,11 @@ static DWORD WINAPI selftest_gate_worker(LPVOID arg)
 		os_sleep_ms(100);
 	}
 
-	const bool ok = ok_rec_start && ok_refused && ok_buf && ok_buttons_off && ok_buttons_on;
+	const bool ok = ok_rec_start && ok_refused && ok_save_refused && ok_buf && ok_buttons_off && ok_buttons_on;
 	obs_log(LOG_INFO,
-		"selftest: gate summary obs-recording=%d refused-while-recording=%d buffer-started=%d "
-		"buttons-disabled=%d buttons-re-enabled=%d",
-		ok_rec_start, ok_refused, ok_buf, ok_buttons_off, ok_buttons_on);
+		"selftest: gate summary obs-recording=%d refused-while-recording=%d save-refused-while-off=%d "
+		"buffer-started=%d buttons-disabled=%d buttons-re-enabled=%d",
+		ok_rec_start, ok_refused, ok_save_refused, ok_buf, ok_buttons_off, ok_buttons_on);
 
 	if (!watch_run_ui_task(RR_GATE_REQ_RESTORE, 8000))
 		obs_log(LOG_WARNING, "selftest: gate settings restore not confirmed (OBS exiting?)");
@@ -899,8 +1020,8 @@ static DWORD WINAPI selftest_gate_worker(LPVOID arg)
 	rr_engine_stop();
 	rr_engine_wait_off(15000);
 	obs_log(LOG_INFO,
-		"selftest finished: %s gate mode (start refused while OBS records, OBS buttons gated while "
-		"buffer runs)",
+		"selftest finished: %s gate mode (save refused while off, start refused while OBS records, "
+		"OBS buttons gated while buffer runs)",
 		ok ? "ok" : "failed");
 	return 0;
 }
@@ -948,6 +1069,11 @@ static void selftest_start(void)
 			 names && *names ? names : "notepad.exe,cmd.exe");
 		cfg.watch_autostart = true;
 		cfg.watch_follow = true;
+
+		/* UI thread here (FINISHED_LOADING): the grouped-capture probe builds
+		 * its private scene, walks it and tears it down before the worker
+		 * starts. It does not touch the live collection. */
+		g_st_watch.ok_group = rr_process_watch_selftest_group_probe();
 
 		g_st_watch.src = obs_source_create("window_capture", "rr_watch_selftest", NULL, NULL);
 		if (!g_st_watch.src) {
@@ -1083,6 +1209,16 @@ static void selftest_start(void)
 
 	rr_settings_resolve_source(&cfg); /* after every override: the source wins, like in production */
 
+	/* The watchdog's run-end media detach is a UI task, so this handoff event
+	 * must exist before the thread starts. Still on the UI thread here, and on
+	 * failure nothing is attached yet. */
+	if (!g_watch_evt)
+		g_watch_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+	if (!g_watch_evt) {
+		obs_log(LOG_INFO, "selftest finished: failed could not create the UI handoff event");
+		return;
+	}
+
 	g_start_cfg = cfg;
 	g_start_cfg_valid = true; /* a profile switch restarts into the self-test folders */
 
@@ -1147,9 +1283,26 @@ static void on_frontend_event(enum obs_frontend_event event, void *data)
 		break;
 
 	case OBS_FRONTEND_EVENT_EXIT:
+		/* No UI task may read plugin state from here on, and one may
+		 * already be queued (the watchdog checks g_st_stop before it
+		 * posts, which races this). The queued task checks the gate and
+		 * returns before it touches anything. */
+		InterlockedExchange(&g_st_ui_stopped, 1);
+		InterlockedExchange(&g_st_stop, 1);
+		/* OBS clears its frontend callbacks right after EXIT
+		 * (OBSBasic::closeWindow), so the unload removal would only log
+		 * "no callbacks". Detach here, while the API still answers.
+		 * Only self-removal is safe in OBS's backward dispatch: the
+		 * watcher callback removes its own entry. */
+#ifdef RR_UI
+		rr_status_dock_uninstall();
+#endif
+		if (g_frontend_event_hooked) {
+			obs_frontend_remove_event_callback(on_frontend_event, NULL);
+			g_frontend_event_hooked = false;
+		}
 		release_watch_src_ui();
 		selftest_detach_media();
-		InterlockedExchange(&g_st_stop, 1);
 		rr_engine_shutdown();
 		break;
 
@@ -1174,6 +1327,7 @@ bool obs_module_load(void)
 
 	rr_settings_load(&g_settings);
 	rr_engine_init();
+	rr_engine_set_save_sound(g_settings.save_sound); /* a refused save before any start still beeps */
 
 	/* 8.5: the global save proc and the saved signal live on OBS's global
 	 * handlers. OBS 33 has no proc_handler_remove and no per-signal
@@ -1207,15 +1361,19 @@ bool obs_module_load(void)
 #endif
 
 	obs_frontend_add_event_callback(on_frontend_event, NULL);
+	g_frontend_event_hooked = true;
 	return true;
 }
 
 void obs_module_unload(void)
 {
-	/* UI thread, Qt loop gone: no OBS_TASK_UI runs after this point. The
-	 * watchdog never touches libobs or the watcher, so dropping the
-	 * watcher here (its cache is UI-thread state) while it may still be
+	/* Called on the UI thread by obs_shutdown, and OBSBasic::closeWindow
+	 * runs that before it queues quit, so the Qt loop still runs here and
+	 * can dispatch a queued self-test task after this returns. Gate those
+	 * first. The watchdog never touches libobs or the watcher, so dropping
+	 * the watcher here (its cache is UI-thread state) while it may still be
 	 * finishing is safe. */
+	InterlockedExchange(&g_st_ui_stopped, 1);
 #ifdef RR_UI
 	rr_process_watch_uninstall();
 	rr_settings_dialog_uninstall();
@@ -1223,13 +1381,22 @@ void obs_module_unload(void)
 	rr_outputs_gate_uninstall(); /* re-enables the OBS buttons it may have disabled */
 #endif
 
-	obs_frontend_remove_event_callback(on_frontend_event, NULL);
+	/* A clean exit already unregistered in the EXIT event, while the API
+	 * still answered. Only an unload without EXIT reaches the frontend
+	 * here, and then the flag is still set. */
+	if (g_frontend_event_hooked) {
+		obs_frontend_remove_event_callback(on_frontend_event, NULL);
+		g_frontend_event_hooked = false;
+	}
 
 	/* The EXIT event stopped the engine already; this call re-runs the
 	 * worker join, so no thread of ours runs once unload returns. */
 	InterlockedExchange(&g_st_stop, 1);
-	if (g_st_thread) {
-		WaitForSingleObject(g_st_thread, 8000);
+	/* The one owner of the watchdog handle, for all three start paths. Only
+	 * a wait that returns WAIT_OBJECT_0 proves the thread exited, so a
+	 * timed-out wait keeps the handle to process exit (as rr_engine_shutdown). */
+	if (g_st_thread && WaitForSingleObject(g_st_thread, 8000) == WAIT_OBJECT_0) {
+		CloseHandle(g_st_thread);
 		g_st_thread = NULL;
 	}
 	rr_engine_shutdown();
@@ -1264,7 +1431,8 @@ bool rr_plugin_set_settings(const struct rr_config *cfg)
 		return false;
 
 	g_settings = copy;
-	g_start_cfg_valid = false; /* the next start re-resolves the folders from the new settings */
+	rr_engine_set_save_sound(copy.save_sound); /* the refusal beep follows the applied setting */
+	g_start_cfg_valid = false;                 /* the next start re-resolves the folders from the new settings */
 #ifdef RR_UI
 	rr_process_watch_refresh(); /* the watcher re-reads these settings on its next tick */
 #endif
@@ -1293,10 +1461,10 @@ void rr_plugin_effective_dirs(const struct rr_config *cfg, char *buffer_dir, siz
 	}
 }
 
-void rr_plugin_start(void)
+enum rr_start_result rr_plugin_start(void)
 {
 	if (recording_blocks_start())
-		return;
+		return RR_START_REFUSED_RECORDING;
 	/* Current settings snapshot, folders resolved here on the UI thread. */
 	struct rr_config cfg = g_settings;
 	char buf[RR_PATHLEN], out[RR_PATHLEN];
@@ -1305,6 +1473,7 @@ void rr_plugin_start(void)
 	snprintf(cfg.output_dir, sizeof(cfg.output_dir), "%s", out);
 	rr_settings_resolve_source(&cfg); /* OBS settings sources are read per start */
 	rr_engine_start(&cfg);
+	return RR_START_QUEUED;
 }
 
 void rr_plugin_stop(void)

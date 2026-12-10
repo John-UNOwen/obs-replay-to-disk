@@ -61,7 +61,7 @@ struct rr_config {
 	bool watch_follow;    /* retarget watch_source below to the foreground app in the list */
 	char watch_names[RR_WATCH_NAMES_LEN];
 	char watch_source_id[RR_WATCH_SOURCE_ID_LEN];     /* obs_source_get_uuid of the capture source */
-	char watch_source_name[RR_WATCH_SOURCE_NAME_LEN]; /* display: "Scene/Name" */
+	char watch_source_name[RR_WATCH_SOURCE_NAME_LEN]; /* display: "Scene/Group/Name" */
 };
 
 /* Fill cfg with the 5.8 defaults. */

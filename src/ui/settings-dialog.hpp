@@ -32,11 +32,16 @@ public:
 	/* Re-read the host settings into the widgets (on every open). */
 	void reload();
 
+	/* Show msg in the error line for 8 s (a start refused because OBS is
+	 * recording), then fall back to the engine's last error. */
+	void show_notice(const QString &msg);
+
 private:
 	void build_ui();
 	QHBoxLayout *dir_row(QLineEdit *edit, bool for_buffer);
 	void populate_encoders(const char *current);
 	void set_buffer_seconds(int total_sec);
+	void normalize_length();
 	int track_mask() const;
 	void on_length_changed();
 	void update_rc_enabled();
@@ -51,6 +56,7 @@ private:
 	QPushButton *m_startStop = nullptr;
 	QPushButton *m_saveBtn = nullptr;
 	QLabel *m_statusLine = nullptr;
+	QLabel *m_hintLine = nullptr;
 	QLabel *m_savedLine = nullptr;
 	QLabel *m_errorLine = nullptr;
 	QLabel *m_diskLine = nullptr;
@@ -84,6 +90,8 @@ private:
 	QTimer *m_timer = nullptr;
 	int m_bufferSeconds = 1800;
 	bool m_syncingLength = false;
+	QString m_notice;
+	qint64 m_noticeUntil = 0;
 	struct rr_config m_saved;
 };
 

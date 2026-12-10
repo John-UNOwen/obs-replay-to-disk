@@ -6,6 +6,7 @@
  */
 #include "core/ledger.h"
 #include "core/paths.h"
+#include "core/recording-path.h"
 #include "core/settings-clamp.h"
 #include "core/space.h"
 #include "core/window.h"
@@ -594,6 +595,52 @@ static void buffered_seconds_is_capped_at_window(void)
 	rr_ledger_destroy(l);
 }
 
+/* The Save gate the UI shows: the engine's own selection decision. Before the
+ * first segment closes there is nothing to save, and the button must say so by
+ * staying unavailable rather than by doing nothing when pressed. */
+static void save_gate_needs_a_closed_saveable_run(void)
+{
+	rr_ledger_t *l = rr_ledger_create(30);
+
+	/* Only the open first segment: no closed footage, so a save cannot run. */
+	rr_ledger_seed(l, "C:/buf/rrseg_00.mkv", 0);
+	assert(rr_window_last_closed_end(l) == 0);
+	assert(!rr_window_saveable(l, 30, 0, 512));
+
+	/* Ended but not released (the muxer still writes it): still no. */
+	assert(rr_ledger_boundary(l, "C:/buf/rrseg_01.mkv", SEC(10)) == 0);
+	assert(rr_window_last_closed_end(l) == 0);
+	assert(!rr_window_saveable(l, 30, 0, 512));
+
+	/* The first closed segment opens the gate. */
+	rr_ledger_mark_closed(l, 0, MIB(4));
+	assert(rr_window_last_closed_end(l) == SEC(10));
+	assert(rr_window_saveable(l, 30, 0, 512));
+
+	/* "Since last save" with nothing closed after the last save: no. */
+	assert(!rr_window_saveable(l, 30, SEC(10), 512));
+
+	/* The save limit refuses an oversized run. */
+	assert(!rr_window_saveable(l, 30, 0, 0));
+	assert(rr_window_saveable(l, 30, 0, 1));
+
+	rr_ledger_destroy(l);
+
+	/* A held newest file above a closed run is skipped, not a refusal. */
+	rr_ledger_t *l2 = rr_ledger_create(30);
+	rr_ledger_seed(l2, "C:/buf/rrseg_00.mkv", 0);
+	assert(rr_ledger_boundary(l2, "C:/buf/rrseg_01.mkv", SEC(10)) == 0);
+	rr_ledger_mark_closed(l2, 0, MIB(4));
+	assert(rr_ledger_boundary(l2, "C:/buf/rrseg_02.mkv", SEC(20)) == 1); /* held */
+	assert(rr_window_last_closed_end(l2) == SEC(10));
+	assert(rr_window_saveable(l2, 30, 0, 512));
+	rr_ledger_destroy(l2);
+
+	/* No session (no ledger): no save. */
+	assert(!rr_window_saveable(NULL, 30, 0, 512));
+	assert(rr_window_last_closed_end(NULL) == 0);
+}
+
 static void space_estimate_and_preflight(void)
 {
 	/* 30 Mbps × 1800 s = 6.75e9 bytes (handoff section 10: ≈ 6.8 GB). */
@@ -760,6 +807,48 @@ static void output_dir_absolute_not_drive_root(void)
 	assert(rr_paths_check_output_dir("out") == RR_PATH_NOT_ABSOLUTE);
 	assert(rr_paths_check_output_dir("out\\sub") == RR_PATH_NOT_ABSOLUTE);
 	assert(rr_paths_check_output_dir("C:out") == RR_PATH_NOT_ABSOLUTE); /* drive-relative */
+}
+
+static void obs_recording_dir_resolution_order(void)
+{
+	char out[128];
+	const char *simple = "C:\\Users\\<username>\\Videos";
+	const char *adv = "D:\\OBS recordings";
+	const char *ff = "E:\\OBS ffmpeg recordings";
+
+	/* The checkup bug: an advanced profile with default empty plugin folders
+	 * landed in Videos because the resolver read Output/RecFilePath, which
+	 * OBS 33 never writes, not the SimpleOutput/FilePath Videos default. */
+	rr_obs_recording_dir("Advanced", "Standard", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, adv) == 0);
+
+	/* AdvOut/RecType "FFmpeg" selects AdvOut/FFFilePath, like OBS 33. */
+	rr_obs_recording_dir("Advanced", "FFmpeg", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, ff) == 0);
+
+	/* Simple mode keeps SimpleOutput/FilePath whatever the seeded AdvOut keys
+	 * hold. */
+	rr_obs_recording_dir("Simple", "Standard", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+	rr_obs_recording_dir("Simple", "FFmpeg", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+
+	/* No Output/Mode: OBS defaults to simple. */
+	rr_obs_recording_dir(NULL, "Standard", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+	rr_obs_recording_dir("", "Standard", adv, ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+
+	/* An empty selected key falls back to Videos, never to the other mode's
+	 * stale path. */
+	rr_obs_recording_dir("Advanced", "Standard", "", ff, simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+	rr_obs_recording_dir("Advanced", "FFmpeg", adv, "", simple, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
+
+	/* No profile config at all. */
+	rr_obs_recording_dir(NULL, NULL, NULL, NULL, NULL, simple, out, sizeof(out));
+	assert(strcmp(out, simple) == 0);
 }
 
 /* rr_paths_is_drive_root() judged on its own contract. The public checkers
@@ -967,6 +1056,7 @@ int main(void)
 	RUN(since_last_save_moves_window_start);
 	RUN(saved_end_advances_only_over_written_footage);
 	RUN(buffered_seconds_is_capped_at_window);
+	RUN(save_gate_needs_a_closed_saveable_run);
 	RUN(space_estimate_and_preflight);
 	RUN(buffer_dir_drive_root_is_refused);
 	RUN(buffer_dir_equal_to_output_dir_is_refused);
@@ -975,6 +1065,7 @@ int main(void)
 	RUN(buffer_dir_device_path_is_refused);
 	RUN(unc_share_root_is_refused);
 	RUN(output_dir_absolute_not_drive_root);
+	RUN(obs_recording_dir_resolution_order);
 	RUN(drive_root_helper_matches_its_contract);
 	RUN(segment_name_pattern);
 	RUN(save_filename_must_be_bare);

@@ -217,8 +217,11 @@
 - Deviations from the handoff:
   - OBS 33 frontend API has no `obs_frontend_get_recording_directory()` (reconfirmed: the
     symbol is absent from obs.dll). The recording folder is resolved on the UI thread from
-    the profile config: `Output/RecFilePath`, else `SimpleOutput/FilePath`, else
-    `%USERPROFILE%\Videos`.
+    the profile config, following OBS 33's `OBSBasic::GetCurrentOutputPath()`:
+    `Output/Mode` "Advanced" uses `AdvOut/FFFilePath` when `AdvOut/RecType` is "FFmpeg" and
+    `AdvOut/RecFilePath` otherwise; every other mode uses `SimpleOutput/FilePath`; an empty
+    selected key falls back to `%USERPROFILE%\Videos`. `Output/RecFilePath` is never read
+    (OBS 33 never writes that key).
   - `obs_data_merge` does not exist in OBS 33.0.1; `extra_encoder_settings` is merged
     with `obs_data_apply(settings, extra)` (copies the extra JSON's items over the
     defaults), before `keyint_sec=1` is set last (5.5).
@@ -229,7 +232,8 @@
     a dead output in BUFFERING). Error text comes from `obs_output_get_last_error` or
     "the output stopped unexpectedly (code N)".
   - The self-test watchdog is a plain worker thread (like WP1's worker) instead of a Qt
-    timer; it logs a `selftest: t=...s state=... total_frames=... lagged=N` line every
+    timer; it logs a `selftest: t=...s state=... total_frames=... lagged=N
+    last_error='...'` line every
     10 s using the OBS 33 getters (wp1-findings), then stops the buffer and logs
     `selftest finished: <ok|failed> <reason>`.
   - Extra (non-5.9) engine log lines: `engine: purged: %s` (stale purge at start, used
@@ -458,7 +462,8 @@
     `core/settings-clamp.h` and `plugin/settings.h` so the C++ UI TUs link the
     C definitions (core stays pure C).
   - Dialog details beyond the handoff words: the minutes+seconds spins are one
-    value (clamped through `rr_settings_clamp_window_sec`); the encoder combo
+    value (clamped through `rr_settings_clamp_window_sec` on Apply/OK, not per
+    keystroke, so digits can be typed at both range edges). The encoder combo
     = "Automatic" + h264/hevc/av1 video encoders passing the 5.8 availability
     rule, plus a kept "(not available)" entry for a configured encoder that
     currently fails it (Apply never silently rewrites an explicit choice);
@@ -466,7 +471,8 @@
     last audio track is refused (mask stays >= 1 bit); the restart prompt fires
     only when the state is not OFF and the settings actually changed.
   - Dock: one multi-line status label + Start/Stop + Save, same 500 ms QTimer;
-    Save enabled only while BUFFERING (the engine ignores it otherwise anyway).
+    Save enabled only once closed footage exists (see "Save requests that
+    cannot run" below).
   - All strings in `data/locale/en-US.ini` via `obs_module_text` (~45 keys);
     `PluginName` already read "Replay to Disk" (unchanged).
 - Open problems:
@@ -1353,7 +1359,9 @@ Reads mirror OBS 33 sources, checked against 33.0.1, not memory:
   TrackIndex; per-track bitrates AdvOut Track<N>Bitrate.
 - RC mapping: bitrate-based (CBR, VBR, QVBR, LA_CBR, NVENC Quality/Latency…)
   → CBR at OBS's bitrate (D14 keeps VBR out); CRF/CQP/ICQ/LDCQ → CQP at
-  OBS's level. Lossless recording → warning + automatic encoder (utvideo/AVI
+  OBS's level. CQVBR and QVBR are reclassified as quality-based on
+  2026-12-10, see the "NVENC CQVBR and AMD QVBR" section at the end. Lossless
+  recording → warning + automatic encoder (utvideo/AVI
   cannot be mirrored). Simple mode's x264Settings is a raw options string,
   not JSON → not inherited.
 
@@ -1405,19 +1413,22 @@ Module src/ui/process-watch.cpp (RR_UI, UI-thread QTimer, 2 s tick):
   Selector written exactly like the OBS picker (window-helpers.c add_window:
   title:class:exe, # → #22, : → #3A) plus priority=exe. Non-listed foreground
   keeps the last target; unresolvable exe (elevated) keeps it too.
-- Source found by obs_source_get_uuid walking obs_frontend_get_scenes (cached
-  ref; scene-walk warning if it vanished). Dialog combo enumerates all capture
-  sources with "Scene/…/Name" paths (recursive prefix walk; no parent-walk:
-  obs_sceneitem_get_parent is not public API).
+- Source found by obs_source_get_uuid walking obs_frontend_get_scenes, groups
+  included (cached ref, scene-walk warning if it vanished). Dialog combo
+  enumerates all capture sources with "Scene/Group/Name" paths: a recursive
+  prefix walk that descends through obs_sceneitem_group_enum_items. It has no
+  parent-walk because obs_sceneitem_get_parent is not public API.
 Settings: watch_autostart/watch_follow/watch_names/watch_source_id/
 watch_source_name in rr_config + settings.json. Refresh on every dialog apply
 (rr_process_watch_refresh).
 
-Selftest watch mode (RR_SELFTEST=watch): timer schedule t=3 spawn foreground
+Selftest watch mode (RR_SELFTEST=watch): arm-time grouped-capture probe (a
+private scene with a group and a capture, the live collection untouched),
+then timer schedule t=3 spawn foreground
 app / 12 check autostart+follow / 15 spawn hidden app / 21 check background
 ignored + terminate app / 28 check buffer kept running; cleanup + stop +
 finish are not a scheduled tick but run at loop exit, RR_SELFTEST_RUN seconds
-(default 120). The source is a
+(default 120). The follow source is a
 standalone window_capture created by the selftest and pinned via
 rr_process_watch_pin_source (no scene touches from the watchdog thread).
 Watch exes: the rig compiles private scratch apps (rr-watch-app GUI +
@@ -1581,7 +1592,9 @@ gersemi+clang-format clean).
   `apply_advanced_encoder`, `src/plugin/settings-source.c:147,:250-266`).
   CQVBR stays CBR-at-bitrate (OBS itself feeds that bitrate into the
   encoder's rate-control parameters; its `target_quality` is not a QP
-  constant quality could express).
+  constant quality could express). That reading of CQVBR was wrong: the OBS
+  encoder zeroes that bitrate and uses `target_quality`. See the "NVENC
+  CQVBR and AMD QVBR" section at the end.
 - 14. A zero recording mask fell back to track 1 in both modes. OBS
   33 advanced recording with no RecTracks (legacy profiles) uses
   `AdvOut/TrackIndex` as the mask itself (AdvancedOutput.cpp:356-362);
@@ -1765,3 +1778,991 @@ rig tree does not carry — the rig runs Release DLLs.
 Rig state after the run: profile baseline untouched, OBS recording landed in
 the profile's recording folder (Videos, outside the run dir) as OBS's own
 file; selftest buffer/out under `gate-r2` were purged on stop.
+
+Evidence note for the 2026-12-10 sections: OBS keeps about ten logs and
+rotates the rest, so most run logs from the fix round are gone. The pinned
+runs are `gate-r8`, `watch-r12` and `uaf-r1`, each with an `evidence.log` in
+its run dir, plus the pre-fix crash logs under
+`.testrig/obs/config/obs-studio/crashes/`. A claim whose run log was rotated
+away rests on the code path cited next to it, the unit tests in `tests/`, and
+the Qt harnesses described per section. A SHA256 below names the DLL one run
+used; the build is not reproducible, so a rebuild from the same tree has a
+different hash.
+
+## Advanced recording path from the OBS profile (checkup 2026-12-10)
+
+- Finding: `resolve_recording_dir()` read `Output/RecFilePath`, a key OBS 33
+  never writes, then fell back to `SimpleOutput/FilePath`. In advanced output
+  mode the seeded simple path (Videos) won, so with the default empty plugin
+  folders the buffer and saves ignored the OBS advanced recording path.
+- Fix: `src/core/recording-path.c` resolves the folder like OBS 33
+  `OBSBasic::GetCurrentOutputPath()`: advanced mode uses `AdvOut/FFFilePath`
+  when `AdvOut/RecType` is "FFmpeg" and `AdvOut/RecFilePath` otherwise, every
+  other mode uses `SimpleOutput/FilePath`, and an empty selected value falls
+  back to `%USERPROFILE%\Videos`. `resolve_recording_dir()` reads those keys
+  and calls it. Regression test: `obs_recording_dir_resolution_order` in
+  `tests/test_core.c`.
+- Rig proof, `adv-folder-r1` (OBS 33.0.1, profile `Mode=Advanced`,
+  `AdvOut/RecFilePath=<run>\obs-rec`, plugin folders empty, autostart on):
+  `buffer started: ... dir=<run>\obs-rec\.rolling-replay-buffer`.
+  `adv-folder-ff` (`RecType=FFmpeg`, `FFFilePath=<run>\obs-ff`):
+  `buffer started: ... dir=<run>\obs-ff\.rolling-replay-buffer`.
+- Deterministic check beyond the unit test: a one-off harness linked
+  `src/core/recording-path.c` against OBS 33's own `util/config-file` parser
+  and read a copy of the rig `basic.ini`. For the advanced standard profile
+  the old resolver returned `C:\Users\<username>\Videos` while the new one
+  returned the advanced path; with `RecType=FFmpeg` the new one returned
+  `FFFilePath`.
+- Regression: `RR_SELFTEST=gate` (`gate-r3`) and `RR_SELFTEST=watch`
+  (`watch-r8`) both end `selftest finished: ok ... mode`.
+
+## OBS exit while the buffer runs (checkup 2026-12-10)
+
+- Finding: `rr_outputs_gate_uninstall()` re-enabled OBS's control-panel
+  buttons through raw `QPushButton *` pointers cached by `findChild()`. OBS 33
+  destroys the main window during `OBSBasic::Shutdown()` (EXIT event,
+  `deleteLater()`, queued quit) and only then unmaps the module from
+  `~OBSApp` (`obs_shutdown`). Closing OBS while the buffer ran therefore called
+  `QWidget::setEnabled` on a destroyed button.
+- Fix: the button cache is `QPointer<QPushButton>`, so it reads null once the
+  button is destroyed. `find_button()` refinds a live button, and the unload
+  re-enable skips a null one. A live button still gets its enabled state back,
+  which is what a plugin reload needs.
+- Rig proof, pre-fix DLL, run `uaf-before` (`RR_SELFTEST=buffer`, WM_CLOSE
+  while the buffer ran, OBS 33.0.1): unhandled exception `c0000005` in
+  `qt6widgets.dll`. The crash log stack is
+  `obs-replay-to-disk.dll!obs_module_unload+0x168`,
+  `obs.dll!free_module+0x3e`, `obs.dll!obs_shutdown+0x7ff`,
+  `obs64.exe!OBSApp::~OBSApp+0x32e`. `dumpbin /disasm` on that DLL puts the
+  return address `+0x168` on the `QWidget::setEnabled` call inside the unload
+  loop. The same stack appears in the two earlier crash logs from this rig
+  (2026-12-10 10:00:12 and 10-02-49).
+- Rig proof, fixed DLL, run `uaf-r1` on the final Release DLL (`RR_SELFTEST=buffer`,
+  WM_CLOSE while the buffer ran, evidence.log in the run dir): OBS exits with
+  code 0, the log has `buffer stopped`, `plugin unloaded` and
+  `Number of memory leaks: 1`, and no new file appears under `crashes/`.
+- Deterministic check: a one-off Qt test compiled `src/ui/outputs-gate.cpp`
+  with the OBS frontend API stubbed out and deleted the window before the
+  uninstall, in OBS's order. Built under MSVC AddressSanitizer, the pre-fix
+  file crashes inside `rr_outputs_gate_uninstall` at the `setEnabled` call. The
+  fixed file passes both orders: window already deleted (three buttons
+  destroyed, none touched) and window alive (all three re-enabled).
+- Regression: `RR_SELFTEST=gate` on the final Release DLL (`gate-r8`,
+  evidence.log) ends `selftest finished: ok gate mode`, including
+  `buttons-disabled ok` and `buttons-re-enabled ok`.
+  `RR_SELFTEST=watch` passed on the same final Release DLL as `watch-r12`
+  (`selftest finished: ok watch mode`, `watch summary group=1 autostart=1
+  follow=1 follow-retry=1 background-away=1 kept-running-after-exit=1`;
+  evidence.log in the run dir). Earlier attempts (`watch-r9` to `watch-r11`)
+  failed for an environmental reason: an invisible `OpenWith.exe` broker window
+  held the desktop foreground and neither `SetForegroundWindow` nor
+  `SwitchToThisWindow` moved it, so the watcher never saw a foreground test
+  app. The pre-fix DLL failed the same checks in the same state (run
+  `watch-prefix`). Once that window went away the run passed unchanged.
+
+## Self-test UI task at module unload (checkup 2026-12-10)
+
+- Finding: `watch_run_ui_task()` posts a self-test task with
+  `obs_queue_task(OBS_TASK_UI, watch_ui_task, NULL, false)` and gives up on it
+  when the wait times out or `g_st_stop` is set, but it cannot cancel the
+  posted event. OBS wraps the callable in a Qt invocation
+  (`ui_task_handler`, `.deps/obs-studio-33.0.1/frontend/OBSApp.cpp:1265-1271`),
+  so the plugin function runs whenever the loop gets to it. The EXIT handler
+  set `g_st_stop` only after `release_watch_src_ui()` and
+  `selftest_detach_media()`, and the watchdog checks `g_st_stop` only before
+  it posts. A task posted just before, or during that detach, therefore stayed
+  queued.
+- Why it runs after shutdown: OBS drains posted events inside
+  `OBSBasic::ClearSceneData()` (`.deps/obs-studio-33.0.1/frontend/widgets/
+  OBSBasic_SceneCollections.cpp:1620-1629`), then runs the EXIT event,
+  `obs_frontend_set_callbacks_internal(nullptr)`, `applicationShutdown()`
+  (the `obs_shutdown()` module unload) and the queued quit in the same
+  `OBSBasic::closeWindow()` call
+  (`.deps/obs-studio-33.0.1/frontend/widgets/OBSBasic.cpp:1889-1910`). The Qt
+  loop is still running through all of them, so a task left after the last
+  drain is dispatched after `obs_shutdown()`. A `RR_WATCH_REQ_READD` task then
+  called `obs_source_create()`, and `get_source_info()` dereferences the freed
+  `obs` context (`.deps/obs-studio-33.0.1/libobs/obs-source.c:53-55`,
+  `obs` freed at `libobs/obs.c:1471-1472`). The other request kinds reached
+  the watcher or gate state that the unload had already dropped.
+- OBS 33.0.1 never actually closes a module library: `os_dlclose` is
+  commented out (`.deps/obs-studio-33.0.1/libobs/obs-module.c:871-873`). The
+  queued call therefore lands in mapped code. The fault is the
+  use-after-shutdown state, and a future OBS that closed the library would
+  fault at the call itself.
+- Fix: a `g_st_ui_stopped` gate in `src/plugin-main.c`. The EXIT handler sets
+  it first, before `g_st_stop` and before the two releases. `obs_module_unload`
+  sets it before the UI uninstalls. `watch_run_ui_task()` refuses to post and
+  leaves its wait once the gate is set. `watch_ui_task()` checks the gate as
+  its first statement and returns without signalling the event and without
+  reading any settings, source or widget. A worker waiting on that task sees
+  the gate and logs `the UI thread did not answer` instead of reading a stale
+  result.
+- Guarantee: a task can still be invoked after the unload callbacks, but it
+  only reads a plugin static and returns. The static and the function stay
+  mapped because libobs does not close module libraries. If a future OBS
+  unmapped modules before the loop stopped, no plugin-side check could make a
+  queued callable safe, and the only fix would be to never leave one queued
+  (libobs has no cancellation API).
+- Compiled check on the Debug object (`build_x64`, 2026-12-10): `watch_ui_task`
+  starts with `mov eax,[g_st_ui_stopped] / test eax,eax / je`, and the set
+  path jumps straight to the return. `obs_module_unload` starts with
+  `xchg [g_st_ui_stopped],1` before its first call. The EXIT arm of
+  `on_frontend_event` writes `g_st_ui_stopped`, then `g_st_stop`, then calls
+  the two releases and `rr_engine_shutdown`.
+- Rig: `RR_SELFTEST=gate` run `gate-r4` ends `selftest finished: ok gate mode`
+  and OBS exits cleanly (`plugin unloaded`, `Number of memory leaks: 1`, no
+  crash log). `RR_SELFTEST=watch` run `watch-r9` reaches
+  `selftest finished: failed watch mode` with follow, follow-retry and
+  background-away FAIL (empty window string) and autostart and kept-running
+  ok. The cause is the stray `OpenWith.exe` described in the previous section
+  (PID 12148, started 10:26, `SetForegroundWindow`, `AttachThreadInput` and
+  `SwitchToThisWindow` all return False). The pre-fix DLL failed identically
+  (`watch-prefix`, 10:41). This fix does not touch the watcher or the follow
+  path, and the run logged every task step (delete, re-add, restore) through
+  to the summary.
+- Shutdown with a live watchdog (`watch-midclose`, WM_CLOSE at t≈14 while the
+  watch schedule ran): the EXIT handler set the gate, the worker's final
+  release task was refused (`selftest: watch release task not confirmed (OBS
+  exiting?)`), the EXIT handler did the release, OBS logged `plugin unloaded`
+  and exited with code 0, and no crash log was written.
+
+## Buffer length typing at the range ends (checkup 2026-12-10)
+
+- Finding: both length spins were connected to `valueChanged`, and
+  `on_length_changed()` clamped `minutes*60+seconds` to 30..1800 and wrote both
+  spins back on every keystroke. QSpinBox tracks the keyboard by default, so at
+  either end the first typed digit is already out of range (4 s at 0:30, 1804 s
+  at 30:00). The clamp fired and `setValue()` replaced the line edit text before
+  the second digit arrived: typing 45 s at 0:30 left 0:30, at 30:00 it left
+  30:00, and a following edit of the minutes box started from the reset
+  seconds.
+- Fix: `on_length_changed()` keeps the clamped total for the disk estimate
+  only. `normalize_length()` writes the clamped pair back, and `apply()` calls
+  it before `collect()`. The boxes can be out of range while the user is
+  typing, and Apply/OK commits the 30..1800 clamp into the saved value.
+- Deterministic check: a Qt harness compiled the real
+  `src/ui/settings-dialog.cpp` with OBS and the plugin host stubbed, typed into
+  the length spins with real key events and clicked the dialog's OK button.
+  HEAD fails: 45 s at 0:30 stays 0:30, 45 s at 30:00 resets the box to 0, and a
+  following 29-minute edit saves 29:00. The fixed source passes all seven
+  scenarios: 45 s at 0:30 saves 0:45, 45 s at 30:00 followed by 29 minutes saves
+  29:45, 45 s at 30:00 alone clamps to 30:00, 0 s at 0:30 clamps to 0:30, plus
+  12:00 from the minutes box, an unchanged 1:45 and a 45-minute entry that the
+  minutes spin's own 30 maximum limits to 4:00.
+- Rig: no self-test drives the dialog. `RR_SELFTEST=gate` and
+  `RR_SELFTEST=watch` do not touch this code path, and the final full-gate run
+  covers them.
+
+## Start refused while OBS records: feedback where the user acts (checkup 2026-12-10)
+
+- Finding: `rr_plugin_start()` returned `void`, so the dialog's Start Buffer
+  button and the toggle hotkey could not tell a queued start from the
+  recording refusal. The refusal only logged and called
+  `rr_status_dock_flash()` (HEAD: `src/plugin-main.c:186-195`), and OBS adds
+  plugin docks hidden and floating (`obs_frontend_add_dock_by_id`,
+  `.deps/obs-studio-33.0.1/frontend/OBSStudioAPI.cpp:353-356`), so that line
+  was visible only after opening Docks > Replay to Disk. Both callers then
+  re-read the status, which showed Off with an empty error line (HEAD:
+  `src/ui/settings-dialog.cpp:663-672` and `:682`).
+- Fix: `rr_plugin_start()` returns `enum rr_start_result`
+  (`RR_START_QUEUED` / `RR_START_REFUSED_RECORDING`,
+  `src/plugin/plugin-ui.h:47`).
+  - The dialog uses the result in `on_start_stop()` and in the restart path
+    after Apply (`src/ui/settings-dialog.cpp:681,689`). A refusal goes into the
+    existing error line for 8 s, the same time the dock flashes
+    (`show_notice()`, `:698`). `refresh_status()` clears the notice as soon as
+    the state leaves OFF (`:716`), so a later successful start cannot leave a
+    stale error, and the engine's last error returns after the 8 s.
+  - The hotkey uses the result too (`src/plugin-main.c:120`).
+    `rr_ui_start_refused()` (`src/ui/ui-notify.cpp:17`) puts the text into an
+    open, visible dialog. Otherwise it raises a Windows notification through
+    the OBS tray icon (`QSystemTrayIcon::showMessage`, 8 s), the channel OBS
+    itself uses for output errors
+    (`.deps/obs-studio-33.0.1/frontend/widgets/OBSBasic_SysTray.cpp:101-106`).
+    The tray icon is enabled by default
+    (`.deps/obs-studio-33.0.1/frontend/OBSApp.cpp:394`). With the tray icon
+    disabled, the log and the dock line remain.
+  - The gate selftest's refused-start task calls `rr_ui_start_refused()` too
+    (`src/plugin-main.c:621`), so a rig run exercises the report path in OBS.
+  - The dock line is unchanged: `recording_blocks_start()` still flashes it
+    for every start path.
+- Deterministic check: a Qt harness compiled the real
+  `src/ui/settings-dialog.cpp` and `src/ui/ui-notify.cpp` with OBS and the
+  plugin host stubbed (`%TEMP%\dsh-scratch\start-refused`, run log `run.log`).
+  It opens the dialog through the installed Tools menu callback and arms
+  `rr_plugin_start` to return the refusal the way the gate does:
+  - Start Buffer shows the refusal text in the error line (the harness locale
+    stub returns the `Start.RecordingBlocked` key), the button stays on Start
+    Buffer, and the status line stays Off.
+  - The notice is gone after 8 s and `Last error: engine boom` (the armed
+    engine error) is back.
+  - The notice clears at once when the state leaves OFF.
+  - An accepted start (`RR_START_QUEUED`) shows no notice.
+  - `rr_ui_start_refused()` shows the text in a visible dialog without
+    querying the tray, and queries the tray when the dialog is closed or
+    hidden.
+  Result: `PASS: 0 check failure(s)`.
+- Rig, `RR_SELFTEST=gate`, run `gate-r8` (final Release DLL built from this
+  tree):
+  `engine: start refused, OBS is recording`,
+  `selftest: gate refused start reported where the user acts`,
+  `selftest: gate check refused-while-recording ok (state=0 result=1)`,
+  `selftest: gate check save-refused-while-off ok`,
+  `selftest: gate check buffer-started ok (state=2 result=0)`,
+  `selftest finished: ok gate mode`, then `buffer stopped`, `plugin unloaded`
+  and `Number of memory leaks: 1`, OBS exited cleanly. The gate's refused-start
+  task calls the same `rr_ui_start_refused()` the hotkey calls, and the rig's
+  `user.ini` has `SysTrayEnabled=true`, so OBS 33 took the tray branch and
+  called `QSystemTrayIcon::showMessage` without a crash. The balloon itself is
+  not asserted.
+- `RR_SELFTEST=watch`, run `watch-r12` on the final DLL: green, including the
+  grouped-capture probe (`watch summary group=1 autostart=1 follow=1
+  follow-retry=1 background-away=1 kept-running-after-exit=1`). The earlier
+  `watch-r10` and `watch-r11` failed on the invisible `OpenWith.exe` broker
+  (PID 12148) that held the foreground; the pre-fix DLL failed the same way in
+  `watch-prefix`, so that was environmental.
+- Docs: the README Controls section and the Output gating box in
+  `docs/manual-tests.md` describe the inline line, the tray notification and
+  the unchanged dock line.
+- Gates: Release and Debug clean builds, 0 warning lines, ctest 3/3 in both
+  configs, gersemi `--check` clean, clang-format 19.1.1 on every touched
+  C/C++ file.
+
+## Grouped capture sources in the follow picker (checkup 2026-12-10)
+
+- Finding: the watcher's scene walk recursed only where
+  `obs_scene_from_source()` answered, and that function matches the `scene`
+  source id alone (`.deps/obs-studio-33.0.1/libobs/obs-scene.c:2017-2023`). A
+  group is a scene item whose sub-scene has id `group`
+  (`obs-scene.c:1762-1763`), so `enum_items` and `enum_all_items`
+  (`src/ui/process-watch.cpp:182-193,:232-238` before the fix) skipped a
+  group whole: its window/game captures never appeared in the dialog picker,
+  and `find_capture_source_by_uuid` could not resolve one for follow.
+- Fix: both walks descend through `obs_sceneitem_group_enum_items`
+  (`src/ui/process-watch.cpp:187-193,:242-250`, libobs
+  `obs-scene.c:3987-3997`), the display path stays `Scene/Group/Name`, and a
+  find inside a group stops the outer walk too (`:194`).
+  `find_capture_source_by_uuid` runs the recursion through
+  `find_capture_in_scene` (`:197-219`), and the picker walk through
+  `walk_capture_sources` (`:262-285`), so the selftest probe below exercises
+  the same code the dialog and the watcher use.
+- Selftest: `RR_SELFTEST=watch` runs a grouped-capture probe on the UI thread
+  at arm time (`src/ui/process-watch.cpp:319-383`,
+  `src/plugin-main.c:991-994`). The probe builds a private scene with a group
+  and a `window_capture` through the real libobs APIs, checks the
+  `Scene/Group/Name` path and the uuid lookup, then tears it down. The probe
+  scene is private, so it never reaches OBS's scene list and the live
+  collection is untouched. The watch summary gains `group=` and the final
+  line starts `selftest finished: ok|failed watch mode (grouped capture
+  listed+follow-resolved, ...)`. OBS logs its own "Attempted to add Scene
+  without specifying a canvas" warning twice during the probe: a private
+  scene gets no canvas and `obs_scene_add_group` inherits the null one.
+- Rig proof, final Release DLL built from this tree, run
+  `watch-r12` (evidence.log in the run dir): `selftest: watch group probe ok
+  (path='rr_watch_group_probe/rr_watch_group_probe_group/rr_watch_group_probe_cap'
+  want='rr_watch_group_probe/rr_watch_group_probe_group/rr_watch_group_probe_cap'
+  listed=1 resolved=1)`, `watch summary group=1 autostart=1 follow=1
+  follow-retry=1 background-away=1 kept-running-after-exit=1`, and
+  `selftest finished: ok watch mode`.
+- Live-collection check during the round (runs `watch-g2` to `watch-g4`, with a
+  temporary group fixture `Scene` > `rig_group` (group) > `rig_cap`
+  (window_capture), removed afterwards): the plugin logged
+  `selftest: watch picker grouped path 'Scene/rig_group/rig_cap'` and
+  `selftest: watch picker grouped resolve ok (grouped paths=1)`, the real
+  `find_capture_source_by_uuid` over `obs_frontend_get_scenes` resolving the
+  grouped source. Those OBS logs have since been rotated away, so the archived
+  evidence for the walkers is the `watch-r12` probe above. The probe runs
+  `walk_capture_sources` and `find_capture_in_scene`, the same functions the
+  picker and the follow lookup call.
+- Watch regression: `watch-r12` is green on the final DLL. The earlier
+  attempts (`watch-r9` to `watch-r11`) failed while an invisible `OpenWith.exe`
+  broker window held the desktop foreground: the follow, follow-retry and
+  background checks saw `window=''` and the group check was already ok. The
+  pre-fix DLL failed the same checks in that state (`watch-prefix`), so the
+  failure was environmental, not a regression.
+- Docs: the README follow bullet says groups are included, and the Process
+  watcher box in `docs/manual-tests.md` has a grouped-capture check.
+
+## Frontend callbacks removed before OBS clears them (checkup 2026-12-10)
+
+- Finding: `obs_module_unload` removed the two frontend event callbacks and
+  the status dock (`src/plugin-main.c:1278`, `src/ui/process-watch.cpp:661`,
+  `src/ui/status-dock.cpp:122` before the fix). OBS dispatches
+  `OBS_FRONTEND_EVENT_EXIT`, then clears the frontend callbacks
+  (`.deps/obs-studio-33.0.1/frontend/widgets/OBSBasic.cpp:1897-1901`) and only
+  later calls `obs_shutdown`. Every call after the clear logs
+  `Tried to call ... with no callbacks!`
+  (`frontend/api/obs-frontend-api.cpp:13-26`) and removes nothing, so every
+  clean exit logged the two event-callback errors before `plugin unloaded`.
+  Qt had already deleted the dock with the main window, so its removal did
+  nothing and logged nothing.
+- Fix: detach in the EXIT handler while the API still answers.
+  `on_frontend_event` removes itself and calls `rr_status_dock_uninstall`
+  (`src/plugin-main.c:1204-1215`), and `watch_frontend_event` removes itself
+  (`src/ui/process-watch.cpp:634-645`). Each callback removes only its own
+  entry: OBS walks the callback vector backwards
+  (`frontend/OBSStudioAPI.cpp:754-765`), so erasing the running entry is safe,
+  while erasing a second entry in the same dispatch would make the loop index
+  past the end. `obs_module_unload` keeps the removals as the fallback for an
+  unload without EXIT and skips them through `g_frontend_event_hooked`,
+  `g_watch_event_hooked` and `g_dock_content`
+  (`src/plugin-main.c:1279-1302`).
+- Rig proof, final Release DLL (SHA256
+  `5E140F898D924975D7B72C38E73502284CC31240B1C93D8592AC8516D98AA18B`),
+  `gate-r3`: `selftest finished: ok gate mode`, and the shutdown has no
+  `Tried to call` line from the plugin before `plugin unloaded`. `watch-r8`
+  ends `selftest finished: failed watch mode` on the known `OpenWith.exe`
+  (PID 12148) foreground contamination, with the group probe ok, and its
+  shutdown is equally clean. A control run with the plugin folder renamed
+  away still logs one `obs_frontend_remove_event_callback` error from a stock
+  output UI module, at the same position before `plugin unloaded`, so the
+  remaining line is not the plugin's.
+- Gates: Release and Debug clean builds with zero warning lines, ctest 3/3 in
+  both configs, clang-format 19.1.1 reported no changes on the three touched
+  files.
+
+## Filename format keeps its spaces (checkup 2026-12-10)
+
+- Finding: `build_final_path()` passed `space=false` to
+  `os_generate_formatted_filename` (`src/plugin/engine.c:1146` and `:1154`),
+  and OBS then replaced every space of the configured format with `_`
+  (`.deps/obs-studio-33.0.1/libobs/util/platform.c:778-779`). The dialog
+  accepts a format with spaces, OBS's own default format contains one
+  (`frontend/widgets/OBSBasic.cpp:699`), and the manual test expects
+  `Best Moment ...`, yet a save landed as `Best_Moment_....mp4`.
+- Fix: both calls pass `true`, OBS's default. OBS's own generator keeps
+  spaces unless its per-output "without spaces" option is set
+  (`frontend/OBSApp.cpp:1573` passes `!noSpace`), and the plugin offers no
+  such option.
+- Rig proof, pre-fix run `fmt-before` (Release DLL SHA256
+  `5E140F898D924975D7B72C38E73502284CC31240B1C93D8592AC8516D98AA18B`): the
+  selftest override `RR_SELFTEST_FILENAME='Best Moment %CCYY-%MM-%DD
+  %hh-%mm-%ss'` wrote `out\Best_Moment_2026-12-10_13-00-32.mp4`. Post-fix
+  run `fmt-after` (SHA256
+  `76F765152F6388D8C8C4D1686110140120A463F52ACE1F2E541BF7AD4435FD11`) wrote
+  `out\Best Moment 2026-12-10 13-02-52.mp4` with `save finished: ...
+  warnings=0`.
+- No-clobber with spaces: run `fmt-suffix` (two saves, format `Best Moment`)
+  wrote `Best Moment.mp4` then `Best Moment_2.mp4`. The advisory suffix
+  pick and the exclusive rename both run on the spaced stem, and
+  `rr_paths_is_safe_filename` accepts spaces (`my replay (2).mp4` in
+  `tests/test_core.c`), so the generated name is not diverted to the
+  default.
+- Gates: Release and Debug builds with zero warning lines, ctest 3/3 in
+  both configs, clang-format on `src/plugin/engine.c`. The README filename
+  row and the manual test now state that spaces are kept.
+
+## OBS Advanced mode's FFmpeg recording type (checkup 2026-12-10)
+
+- Finding: `resolve_recording()` read `AdvOut/RecEncoder` and
+  `recordEncoder.json` without reading `AdvOut/RecType`. OBS 33 advanced
+  recording with `RecType` "FFmpeg" never creates the recording video
+  encoder: it creates an `ffmpeg_output` and takes FFVEncoder/FFVBitrate/
+  FFABitrate/FFAudioMixes instead (`AdvancedOutput.cpp:62-81`, `:426-490`).
+  The plugin therefore inherited the standard recorder's leftover encoder and
+  JSON, or the streaming encoder when `RecEncoder` was "none", plus RecTracks
+  and Track<N>Bitrate that no longer describe the recording, and logged
+  nothing.
+- Fix: `advanced_rec_type_is_ffmpeg()` (`src/plugin/settings-source.c:430-437`)
+  checks `AdvOut/RecType` case-insensitively like OBS (`astrcmpi(recType,
+  "FFmpeg")`, `AdvancedOutput.cpp:73`). `resolve_recording()` warns and
+  returns before either RecEncoder branch (`:443-449`, the return also skips
+  `inherit_audio`), so the plugin keeps its own encoder, rate control,
+  bitrate, audio tracks and audio bitrate. Mapping the FFmpeg keys was
+  rejected: FFVEncoder is an FFmpeg encoder name, not a libobs encoder id,
+  and FFVCustom is an FFmpeg option string, not encoder JSON, so no OBS
+  encoder could reproduce it. The header comment, the README settings-source
+  paragraph and a manual-test box document the choice.
+- Rig proof, advanced profile `RecType=FFmpeg`, `RecTracks=3`,
+  `Track1Bitrate=128`, `FFVBitrate=7777`, `FFABitrate=111`, `FFAudioMixes=3`,
+  `RR_SELFTEST=buffer`, `RR_SELFTEST_SOURCE=recording`, 15 s runs:
+  - Pre-fix 13:01 Release DLL, `ff-pre-none` (`RecEncoder=none`):
+    `settings source: the recording reuses the streaming video encoder,
+    following the streaming video settings only`, then `recording settings
+    (advanced output): encoder obs_x264, CBR 30000 kbps, audio tracks 0x03 at
+    128 kbps` (FFVBitrate 7777 and FFABitrate 111 ignored). `ff-pre-stale`
+    (`RecEncoder=obs_x264`, recordEncoder.json CBR 44444, x264opts
+    preset=fast): `encoder obs_x264, CBR 44444 kbps`, x264 `preset: fast`.
+  - Fixed Release DLL (SHA256
+    `AD1ED44A513051BB8364D732313D52F565343F5665FE07B14D4B5055BB2BC480`),
+    `ff-post-none` and `ff-post-stale`: `settings source: the recording type
+    is 'FFmpeg', whose output settings the replay buffer cannot inherit:
+    keeping the plugin encoder, rate control, bitrate, audio tracks and audio
+    bitrate`, then `recording settings (advanced output): encoder automatic,
+    CBR 30000 kbps, audio tracks 0x01 at 160 kbps`. Both end `selftest
+    finished: ok buffer ran 15s`.
+  - Regression on the fixed DLL, `std-post` (`RecType=Standard`, same stale
+    recordEncoder.json): no FFmpeg warning, `encoder obs_x264, CBR 44444
+    kbps, audio tracks 0x03 at 128 kbps`, x264 `preset: fast`, `selftest
+    finished: ok buffer ran 15s`. The check only changes the FFmpeg path.
+- Gates: Release and Debug builds 0 warning lines, ctest 3/3 in both configs,
+  clang-format on `src/plugin/settings-source.c`, gersemi `--check` clean.
+  `RR_SELFTEST=gate` (`gate-ff1`) ends `selftest finished: ok gate mode` with
+  all five checks ok (obs-recording, refused-while-recording, buffer-started,
+  buttons-disabled, buttons-re-enabled). `RR_SELFTEST=watch` (`watch-ff1`,
+  `watch-ff2`) still fails the follow checks on the same environmental
+  foreground contamination the earlier 2026-12-10 runs recorded. A foreground
+  probe after `watch-ff1` found PID 12148 (`OpenWith.exe`, empty title,
+  visible) holding the foreground, `watch-ff2` failed the same three checks,
+  and both runs got `window=''` for follow, follow-retry and background-away
+  while the group probe, autostart and kept-running checks are ok. The watch
+  selftest runs the manual settings source, so the resolver change is a no-op
+  there.
+- Rig state after the runs: profile restored to baseline (simple mode,
+  `RecType=Standard`, `RecEncoder=none`, `RecTracks=1`, `Track1Bitrate=160`,
+  `FFVBitrate=6000`, `FFABitrate=160`, `FFAudioMixes=1`, no
+  recordEncoder.json).
+
+## NVENC CQVBR and AMD QVBR map to constant quality (checkup 2026-12-10)
+
+- Finding: `rc_is_quality()` knew only CQP, CRF, ICQ and LDCQ, so NVENC
+  CQVBR and AMD QVBR fell into the bitrate branch
+  (`src/plugin/settings-source.c:147-151`, `:213-221`). Both inherited the
+  `bitrate` left in `streamEncoder.json`/`recordEncoder.json` as CBR, even
+  though OBS hides that bitrate row and the encoders ignore the value. NVENC
+  CQVBR sets `targetQuality` from `target_quality` and zeroes
+  `averageBitRate` and `vbvBufferSize` (`plugins/obs-nvenc/nvenc.c:375-378`,
+  properties `nvenc-properties.c:89-95`). AMD QVBR writes
+  `QVBR_QUALITY_LEVEL` from `cqp` and never sets `TARGET_BITRATE`
+  (`plugins/obs-ffmpeg/texture-amf.cpp:1238-1243`, `:1393-1418`, HEVC
+  `:1899`, AV1 `:2324`). The stale number can come from an earlier CBR or VBR
+  profile, so the buffer encoded CBR at a bitrate OBS no longer uses. The
+  README settings-source paragraph and the code comment said the hidden
+  CQVBR bitrate still drives the encoder, which the OBS sources contradict.
+  This supersedes the "CQVBR stays CBR-at-bitrate" note in the 2026-11-14
+  settings-source round.
+- Fix: `rc_is_quality()` treats CQVBR and QVBR as quality modes and
+  `rc_quality_key()` maps CQVBR to `target_quality` and QVBR to `cqp`
+  (`src/plugin/settings-source.c:144-151`, `:165-185`). The bitrate branch now
+  covers only rate controls that use `bitrate` (`:213-221`). The file header,
+  the branch comment, the README paragraph and a manual-test box describe the
+  mapping.
+- Focused rig probe: advanced recording profile, `RecEncoder=obs_x264`,
+  `recordEncoder.json`, `RR_SELFTEST_SOURCE=recording`, 30 s run, save at
+  t=20. The host has no NVIDIA or AMD encoder, so the profile uses `obs_x264`
+  to reach the resolver. OBS stops at a "Missing Encoders" box with the real
+  `obs_nvenc_h264_tex` on this host, and the resolver reads the same rate
+  control string and quality key for any encoder.
+  - Pre-fix DLL (SHA256
+    `AD1ED44A513051BB8364D732313D52F565343F5665FE07B14D4B5055BB2BC480`),
+    `ss-cqvbr-pre`: `rate_control=CQVBR`, `target_quality=37`,
+    `bitrate=5555` gave the summary `encoder obs_x264, CBR 5555 kbps` and x264
+    `rate_control: CBR`, `bitrate: 5555`. `ss-qvbr-pre`: `rate_control=QVBR`,
+    `cqp=33`, `bitrate=4444` gave `CBR 4444 kbps`, `bitrate: 4444`. Both
+    saves reported `warnings=0`.
+  - Fixed DLL (SHA256
+    `E2122FEC47BC8246C3DBCFCDB86B15E5E25431A2E69D9F7069A164142116FD09`),
+    `ss-cqvbr-post`: the same JSON gave `encoder obs_x264, CQP quality 37`,
+    x264 `rate_control: CRF`, `crf: 37`, `bitrate: 0`. `ss-qvbr-post`: `CQP
+    quality 33`, `crf: 33`. Both saves reported `warnings=0`, and both runs
+    ended `selftest finished: ok buffer ran 30s`.
+  - Regression, `ss-cbr-post`: `rate_control=CBR`, `bitrate=6666` still gave
+    `CBR 6666 kbps` and x264 `bitrate: 6666`, so the bitrate branch is
+    unchanged.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, gersemi `--check CMakeLists.txt` exit 0, clang-format 19.1.1
+  `--dry-run --Werror` on `src/plugin/settings-source.c` exit 0.
+  `RR_SELFTEST=gate` regression `gate-ss1` ended `selftest finished: ok gate
+  mode` with all five checks ok. `RR_SELFTEST=watch` was not re-run here: the
+  watcher runs the manual settings source, which this change does not touch.
+- Rig state after the runs: profile restored to baseline (simple mode,
+  `RecEncoder=none`, no encoder JSON), run dirs `ss-cqvbr-pre`, `ss-qvbr-pre`,
+  `ss-cqvbr-post`, `ss-qvbr-post`, `ss-cbr-post` and `gate-ss1` with their
+  logs.
+
+## Self-test media detach from the watchdog thread (checkup 2026-12-10)
+
+- Finding: `selftest_detach_media()` read and released `g_st_media` with no
+  lock (`src/plugin-main.c:261`). The buffer/save watchdog called it on its own
+  thread when the run ended, and the frontend handlers call the same function
+  on the UI thread (EXIT at `:1247`, SCRIPTING_SHUTDOWN and collection changes
+  at `:1224`, unload at `:1341`). Two threads could pass the `!g_st_media`
+  check together and call `obs_source_release` on one refcount. The EXIT
+  handler sets `g_st_stop` before its detach, but the watchdog checks that flag
+  only at the top of its loop and still runs the detach after the loop, so an
+  OBS close while the buffer runs puts both calls next to each other. The
+  worker also called `obs_set_output_source` off the UI thread, which the file
+  header says never happens.
+- Fix: the run-end detach is a watchdog-to-UI task
+  (`RR_ST_REQ_DETACH_MEDIA`, `src/plugin-main.c:273`, handled in
+  `watch_ui_task` at `:658-662`). The worker posts it through
+  `watch_run_ui_task` and waits up to 8 s (`:343`). The buffer/save path
+  creates the handoff event before the thread starts (`:1154-1161`). Every
+  remaining direct call of `selftest_detach_media` runs on the UI thread: the
+  queued task, the frontend event handlers, and `obs_module_unload` after it
+  joins the watchdog. If OBS is closing, the worker's post is refused and the
+  EXIT handler detaches, the same split the watch tasks use.
+- Rig, Release DLL SHA256
+  `4415A270EF03BCB4C1D153D84D1083FFA82FFAFF67B53165A6390907E82A1AA4`:
+  - `detach-r1` (`RR_SELFTEST=buffer`, 20 s, media on channel 6): `selftest
+    finished: ok buffer ran 20s` with no `media detach task not confirmed`
+    line, so the UI task answered before the log line. The same run at 15 s
+    (`detach-r3`) ended the same way. Both closed through WM_CLOSE
+    (`OBS_EXITED_CLEANLY`), logged `plugin unloaded` and
+    `Number of memory leaks: 1`, and wrote no crash file.
+  - `detach-r2` (WM_CLOSE at t≈7.6 s while the buffer ran): the worker's post
+    was refused (`selftest: media detach task not confirmed (OBS exiting?)`),
+    the EXIT handler detached, `selftest finished: failed interrupted (OBS
+    exit)`, the close helper reported `OBS_EXITED_CLEANLY`, `plugin unloaded`,
+    leaks 1, no crash file.
+  - `detach-g1` (`RR_SELFTEST=gate`, 35 s): `selftest finished: ok gate mode`,
+    all five checks ok, clean shutdown, leaks 1, no crash file.
+  - `RR_SELFTEST=watch` was not re-run: the watch schedule does not post the
+    detach request, and the foreground is still held by the invisible
+    `OpenWith.exe` PID 12148 described above.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 `--dry-run --Werror` on `src/plugin-main.c`
+  exit 0, gersemi `--check CMakeLists.txt` exit 0.
+
+## Tools dialog disk estimate follows the settings source (checkup 2026-12-10)
+
+- Finding: `update_disk_line()` (`src/ui/settings-dialog.cpp:545`) sent
+  `collect()`'s config straight into `rr_config_total_bitrate_kbps()`. The OBS
+  source was resolved only at buffer start (`src/plugin-main.c:223`) and then
+  by the engine preflight (`src/plugin/engine.c:655-660`), so with an OBS
+  source the estimate came from the grayed manual rows. Manual 30000 kbps read
+  6.3 GiB for 30 min while an OBS recording at CBR 6000 holds about 1.3 GiB.
+  Switching the source radio did not refresh the line either, because
+  `update_source_enabled()` did not call `update_disk_line()`.
+- Fix: `rr_settings_resolve_source_quiet()` (`src/plugin/settings-source.h:24`,
+  `src/plugin/settings-source.c:555`) runs the same resolution as the start
+  path through the shared `resolve_source()` (`:509`) and suppresses the log
+  lines through the `RESOLVE_LOG` macro (`:73`). The estimate re-runs on every
+  length edit, so the quiet variant keeps the start summary and the fallback
+  warnings out of the log until a real start. `update_disk_line()` resolves a
+  non-manual config before the estimate (`src/ui/settings-dialog.cpp:550`), and
+  `update_source_enabled()` refreshes the line when the source changes
+  (`:387`). The label names the source: `Disk.Estimate` takes the name as `%3`
+  (`data/locale/en-US.ini:29`), with the new `Disk.SourceManual` (`:30`) and
+  the existing `Source.Streaming`/`Source.Recording` strings. The resolution
+  works on the local config, so it starts nothing and saves nothing. The
+  header gained an `extern "C"` block (`src/plugin/settings-source.h:10-12`) so
+  the C++ dialog can call the C functions.
+- Deterministic check: a Qt harness in the scratch directory (not committed)
+  compiles the real `src/ui/settings-dialog.cpp`, `settings-source.c`,
+  `settings.c`, `space.c`, `paths.c` and `settings-clamp.c`, with OBS and the
+  plugin host stubbed and the locale text read from `data/locale/en-US.ini`.
+  The fake advanced profile has recording CBR 6000, streaming CBR 43000 and
+  track 1 at 160 kbps. The pre-fix dialog read manual 6.3 GiB, recording 6.3 GiB
+  (the finding), recording at 10 min 2.1 GiB and streaming 6.3 GiB. The fixed
+  dialog reads manual 6.3 GiB with "the manual settings", recording 1.3 GiB with
+  "OBS recording settings", recording at 10 min 0.4 GiB, streaming 9.0 GiB with
+  "OBS streaming settings", and manual again 6.3 GiB. The run counted 0
+  `rr_plugin_set_settings`, start, stop and save calls, and 0 log lines from
+  the estimate. A direct logging resolve printed the expected `settings
+  source: recording settings (advanced output): encoder obs_x264, CBR 6000
+  kbps, audio tracks 0x01 at 160 kbps`.
+- Rig: Release DLL SHA256
+  `269330CAF4834CD67A27D9FA2741C4700CB08446F4322852A2339600CE8AAAC1`,
+  `RR_SELFTEST=gate` run `estimate-g3`: `selftest finished: ok gate mode` with
+  all five checks ok, `plugin unloaded`, leaks 1, clean exit.
+  `RR_SELFTEST=watch` run `estimate-w2`: group probe, autostart and
+  kept-running ok, follow, follow-retry and background-away failed with
+  `window=''` under the same invisible `OpenWith.exe` PID 12148 foreground
+  contamination recorded in the earlier 2026-12-10 runs. The watch selftest
+  runs the manual settings source, so this change is a no-op there.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 on `settings-dialog.cpp`,
+  `settings-source.c` and `settings-source.h`, gersemi 0.29.2 `--check
+  CMakeLists.txt` exit 0. README line 57 and the manual test checklist
+  (`docs/manual-tests.md:19`) describe the source-following estimate.
+
+## Save requests that cannot run give feedback (checkup 2026-12-10)
+
+- Finding: a SAVE that could not start was logged only. `handle_save()`
+  returned after `engine: SAVE ignored (state ...)` for every state but
+  BUFFERING (`src/plugin/engine.c:1211-1224` before the fix), and the no-data
+  branch set `counted_fail` and logged `nothing to save` without `set_error`
+  (`:1260-1268`, `:1401-1409`). `rr_play_save_sound` ran only for a finished
+  save and a remux failure (`:1370`, `:1386`). The dialog and the dock enabled
+  Save as soon as the state was BUFFERING (`src/ui/status-dock.cpp:81` at HEAD,
+  and the same line in the dialog), so the first seconds offered a save the
+  engine could not run, and the Save hotkey with the buffer off was silent
+  apart from the log.
+- Fix: the refusals that only logged now go through `refuse_save()`
+  (`src/plugin/engine.c:256`), which sets the status Last error, marks it as a
+  save error, and plays the failure beep when the live save-sound setting is
+  on (`rr_engine_set_save_sound`, `:1743`, kept current at module load, on
+  Apply, and from each start snapshot). The existing `save failed:` path marks
+  its error the same way (`set_save_error`, `:248`), so a later success clears
+  it too. Covered: the OFF, STARTING, SAVING and
+  STOPPING states (`save_state_reason`, `:1250`), a missing output or ledger
+  (`:1275`), a second SAVE inside `save_drain` (`:1095`) or
+  `sweep_save_queue` (`:1047`), and the no-data branches (`nothing buffered
+  yet` when no segment has closed, `nothing new buffered since the last save`
+  for the scope, `:1322`, `:1331`). The shutdown refusal stays log-only on
+  purpose: OBS is tearing its UI down. A successful save clears a save-refusal
+  error (`:1452-1455`) so "nothing buffered yet" cannot outlive a clip, while
+  buffer errors keep their own lifetime (until the next start).
+- Save gating: `struct rr_status` gained `can_save`
+  (`src/plugin/engine.h:40`), set by the worker from `rr_window_saveable`
+  (`src/core/window.c:79`) in `publish_state` and `publish_status_values`
+  (`src/plugin/engine.c:185-236`). The dialog and the dock enable Save only
+  through `rr_save_available()` (`src/ui/status-util.hpp:56`,
+  `src/ui/settings-dialog.cpp:740`, `src/ui/status-dock.cpp:96`), and both
+  status lines show `Status.NothingBuffered` while the buffer runs without
+  closed footage (`status-util.hpp:74`,
+  `src/ui/settings-dialog.cpp:724`). A stale `can_save` cannot enable the
+  button in another state.
+- Decision, Save before the first segment closes: Save Replay is unavailable
+  until a closed segment exists. The Save hotkey still runs the normal flow: it
+  forces a split, so a press in the first seconds usually writes the segment so
+  far (rig: the 1.45 s segment became a 1.00 s clip of 30 frames). A split that
+  lands before the first keyframe fails with the existing `save failed: no
+  video keyframe found` (Last error and beep), and no closed segment within the
+  3 s drain gives `nothing buffered yet`.
+- Deterministic check: `save_gate_needs_a_closed_saveable_run`
+  (`tests/test_core.c:601`) covers `rr_window_saveable` on real ledgers: open
+  only, ended but not released, first closed, since-last-save with nothing new,
+  the save limit, a held newest above a closed run, and a NULL ledger. A Qt
+  harness (`%TEMP%\dsh-scratch\save-feedback`, not committed) compiles the
+  shipped `src/ui/status-util.hpp` with an `obs_module_text` stub and checks:
+  BUFFERING without closed footage gives Save unavailable, the waiting helper
+  true and the hint line shown, BUFFERING with footage gives Save available and
+  no hint, and the OFF, STARTING, SAVING and STOPPING states give Save
+  unavailable even with a stale `can_save`. Result: `PASS: 0 check failure(s)`.
+- Rig, final Release DLL (SHA256
+  `419A3E1518E463768E8CCBC1C585F004F7E7807F1E7580F86DABFBAAFB52DD77`):
+  - `RR_SELFTEST=gate`, run `gate-sf4`: the schedule now also requests a save
+    while the buffer is off at t=12 s and reads the status at t=13 s. Log:
+    `selftest: gate save requested while the buffer is off`, `engine: SAVE
+    ignored (state OFF): the buffer is not running, nothing was saved`,
+    `selftest: gate check save-refused-while-off ok (state=0 last_error='the
+    buffer is not running, nothing was saved')`,
+    `selftest: gate summary obs-recording=1 refused-while-recording=1
+    save-refused-while-off=1 buffer-started=1 buttons-disabled=1
+    buttons-re-enabled=1`, `selftest finished: ok gate mode (save refused while
+    off, start refused while OBS records, OBS buttons gated while buffer
+    runs)`. Clean exit, leaks 1. The rig has no `settings.json`, so save sound
+    defaults to on and that refusal takes the beep branch of `refuse_save`
+    (the beep itself is not visible in a log).
+  - `RR_SELFTEST=save`, run `savefb-r5` (final DLL, saves at t=1 s and 20 s):
+    the early save selected the 1.45 s first segment and wrote a 1.00 s clip
+    (`frames=30 ... warnings=0`), and the later one wrote 20 s (`frames=600 ...
+    warnings=0`). The status lines before and after show `last_error=''`, so a
+    successful save keeps the line clear. Earlier runs `savefb-r1` and
+    `savefb-r2` show the same save flow. `savefb-r2` (save at t=0 s) split a
+    0.45 s segment before the first keyframe and failed with `save failed: no
+    video keyframe found`, and the next successful save cleared it
+    (`last_error=''` at t=10 s).
+  - `RR_SELFTEST=save`, run `savefb-r6` (final DLL, saves at t=5, 5 and 15 s):
+    the two requests at t=5 produce `engine: SAVE ignored (saving): a save is
+    already running`, the first writes a 5 s clip, its success clears the
+    refusal error (`last_error=''` at t=10 s), and the t=15 save writes 15 s.
+    Clean exit, leaks 1.
+  - `RR_SELFTEST=watch`, run `watch-sf2` (final DLL): the group probe,
+    autostart and kept-running checks are ok. Follow, follow-retry and
+    background-away fail again with `window=''` under the invisible
+    `OpenWith.exe` foreground (PID 12148) recorded in the earlier 2026-12-10
+    runs. The save change does not touch the watcher.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, gersemi 0.29.2 `--check CMakeLists.txt` exit 0, clang-format 19.1.1
+  on every touched C/C++ file.
+- Docs: the README Controls bullet and Save sound row, the manual-test
+  Dialog/dock box, and the selftest log-line note in the WP3 section describe
+  the Save gate, the refusal feedback and the early-save behavior.
+
+## Dock refusal line follows the engine state (checkup 2026-12-10)
+
+- Finding: the status dock stored a flashed line with an 8 s deadline and
+  prepended it on every refresh until the deadline
+  (`src/ui/status-dock.cpp:86-91` before the fix), without looking at the
+  engine state. Its only producer is the start refusal
+  (`recording_blocks_start`, `src/plugin-main.c:196-205`), so after OBS
+  recording stopped and a later start succeeded the line still sat above a
+  BUFFERING buffer and claimed a refusal that no longer applied. The dialog
+  already cleared its notice when the state left OFF
+  (`src/ui/settings-dialog.cpp:727-730`), the dock did not.
+- Fix: `refresh()` clears the flash as soon as the state is not OFF
+  (`src/ui/status-dock.cpp:86-95`). A refusal that stays on screen with the
+  buffer off keeps its full 8 s.
+- Deterministic check: a Qt test program in `%TEMP%\dsh-scratch\dock-flash`
+  (not committed) compiles the shipped `src/ui/status-dock.cpp` with OBS and
+  the engine stubbed, installs the dock through `rr_status_dock_install`, and
+  lets the real 500 ms timer run. A pre-fix copy of the same file (only the
+  state check removed) fails four checks: `refusal cleared once the buffer
+  runs`, `status line reads Buffering`, `cleared line does not return when the
+  buffer stops`, `status line back to Off`. The fixed source passes all 13,
+  including `still shown at t=3 s` and `gone after 8 s` while the buffer stays
+  off. Result: `PASS: 0 check failure(s)` fixed, `FAIL: 4 check failure(s)`
+  pre-fix.
+- Rig, Release DLL SHA256
+  `77179603054152EEC5400EEA120E290E46A43348770A2CACE2EBC4AB54A12B49`,
+  `RR_SELFTEST=gate` run `dock-g1` (log
+  `.testrig/obs/config/obs-studio/logs/2026-12-10 15-14-11.txt`):
+  `engine: start refused, OBS is recording` at t=8 s,
+  `selftest: gate check refused-while-recording ok (state=0 result=1)`, the
+  start at t=14 s gives `selftest: gate check buffer-started ok (state=2
+  result=0)`, all six checks ok,
+  `selftest finished: ok gate mode (save refused while off, start refused while
+  OBS records, OBS buttons gated while buffer runs)`, then `buffer stopped`,
+  `plugin unloaded` and `Number of memory leaks: 1`. OBS exited cleanly. The
+  run reaches both halves of the fix's path (flash while OFF, then a state
+  change away from OFF), but the dock text is not in the OBS log, so the test
+  program above is the direct proof.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 on `status-dock.cpp` and `status-dock.hpp`,
+  gersemi 0.29.2 `--check CMakeLists.txt` exit 0.
+- Docs: the README Controls bullet and the Output gating box in
+  `docs/manual-tests.md` say the dock line clears as soon as a start succeeds.
+
+## Watcher toggles that cannot act are refused (checkup 2026-12-10)
+
+- Finding: `apply()` validated the folders, the audio tracks and the filename,
+  then saved both watcher toggles as they were (at HEAD
+  `src/ui/settings-dialog.cpp:536-661`). `watch_tick` no-ops when the parsed
+  name list is empty: autostart snapshots no names and never sees a rising edge
+  (`src/ui/process-watch.cpp:562`), and follow returns before the foreground
+  read on `!cfg.watch_source_id[0] || wanted.isEmpty()`
+  (`src/ui/process-watch.cpp:586`, the checkup pointed at `:438-466`). The
+  watcher group (HEAD `src/ui/settings-dialog.cpp:214-226`) had no hint, so
+  "Start the buffer when a listed process starts" with an empty list, or
+  Follow with the picker on None, was accepted, saved, and then did nothing on
+  every 2 s tick. The dialog said nothing and the watcher logged nothing,
+  because the empty list never reaches a log line.
+- Fix: `rr_process_watch_name_count()` (`src/ui/process-watch.cpp:79`,
+  declared in `src/plugin/plugin-ui.h:85`) counts names through the same
+  `parse_watch_list()` the tick uses (`:63`), so spaces and bare commas mean an
+  empty list in both places. `apply()` refuses before `rr_plugin_set_settings`
+  while either toggle is on and the count is 0 (`Error.WatchNamesEmpty`,
+  `src/ui/settings-dialog.cpp:667`), and while Follow is on with an empty
+  `watch_source_id` (`Error.WatchNoSource`, `:672`). A refused Apply writes
+  nothing, so the saved settings keep the values the dialog had before it.
+  The group now carries a grey `Watch.Hint` line under the form
+  (`src/ui/settings-dialog.cpp:230`), and `Watch.Names` reads "Process names
+  (comma separated, .exe optional):" (`data/locale/en-US.ini:68`). The new
+  strings are `Watch.Hint` (`:69`), `Error.WatchNamesEmpty` (`:90`) and
+  `Error.WatchNoSource` (`:91`).
+- Deterministic check: a Qt harness in `%TEMP%\dsh-scratch\watch-toggles` (not
+  committed) compiles the shipped `settings-dialog.cpp`, `process-watch.cpp`,
+  `settings.c`, `settings-source.c`, `paths.c`, `space.c` and
+  `settings-clamp.c`, with OBS and the plugin host stubbed and the locale read
+  from `data/locale/en-US.ini`. The fake saved settings name a follow source
+  uuid that is not in the scene list, which gives the picker its
+  "not in any scene now" row. Fixed dialog: 30 checks pass, including follow
+  with an empty list refused with `Error.WatchNamesEmpty`, a list of spaces and
+  commas refused the same way, autostart with that list refused, Follow with
+  row None refused with `Error.WatchNoSource`, a complete configuration saved,
+  and a later empty list refused without changing the saved names or toggles.
+  The pre-fix copy of the dialog (HEAD) fails 15 of the 27 checks it reaches:
+  it saves every one of those invalid combinations, has no hint, and overwrites
+  the saved names. Result: `PASS: 0 failure(s)` fixed, `FAIL: 15 failure(s)`
+  pre-fix.
+- Rig, Release DLL SHA256
+  `A7CA2BF271B8A37B92827596B319A6FF53772B6DC2B0D50846337412FB1C8818`:
+  - `RR_SELFTEST=gate`, run `gate-wt1`: all six checks ok,
+    `selftest finished: ok gate mode (save refused while off, start refused
+    while OBS records, OBS buttons gated while buffer runs)`, `plugin
+    unloaded`, `Number of memory leaks: 1`, `OBS_EXITED_CLEANLY`.
+  - `RR_SELFTEST=watch`, run `watch-wt1`: `selftest: watch check follow ok
+    (window='rr watch app:rrwatchapp:rr-watch-app.exe')`, follow-retry ok,
+    background-away ok, `selftest: watch summary group=1 autostart=1 follow=1
+    follow-retry=1 background-away=1 kept-running-after-exit=1`, `selftest
+    finished: ok watch mode`, `plugin unloaded`, leaks 1, clean exit.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 `--dry-run --Werror` exit 0 on
+  `settings-dialog.cpp`, `process-watch.cpp` and `plugin-ui.h`, gersemi 0.29.2
+  `--check CMakeLists.txt` exit 0.
+- Docs: the README Process watcher section says Apply refuses an enabled
+  toggle that cannot act, and the Process watcher box in
+  `docs/manual-tests.md` has a matching check plus the new label text.
+
+## Disk figures use GiB (checkup 2026-12-10)
+
+- Finding: the dialog estimate and the status line divided bytes by 1024^3
+  (`src/ui/settings-dialog.cpp:557-559`, `src/ui/status-util.hpp:49-50`) but
+  the locale called the result GB (`data/locale/en-US.ini:25`, `:30`), while
+  the docs used decimal GB. The default estimate (30000 kbps video plus track
+  1 at 160 kbps over 30 min) is 6,786,000,000 bytes, or 6.3 GiB, which the
+  dialog printed as "6.3 GB". The README put the 30 Mbps row at 6.8 GB, the
+  same window at 10^9 bytes per GB. Every row of the table disagreed with the
+  dialog by the binary/decimal factor.
+- Fix: the divisor is the binary one the rest of the disk code uses
+  (`src/core/space.c:6` reserves GiB, `src/plugin/engine.c:696` logs MiB), so
+  the unit is GiB and the labels and docs changed, not the arithmetic.
+  `Status.Disk` reads `%1 GiB on disk` and `Disk.Estimate` names GiB for both
+  figures (`data/locale/en-US.ini:25`, `:30`). The README disk table is
+  rewritten in GiB (20 Mbps: 4.2/8.4, 30 Mbps: 6.3/12.6, 50 Mbps: 10.5/21.0)
+  and defines the unit (`README.md:81-87`). The manual checklist watches the
+  "GiB on disk" line, expects 6.3 GiB at the default, and expects 1.3 GiB with
+  the CBR 6000 recording source (`docs/manual-tests.md:10`, `:20`). The
+  readings in "Tools dialog disk estimate follows the settings source" above
+  are relabeled GiB with the same numbers.
+- Deterministic check: the Qt harness in `%TEMP%\dsh-scratch\estimate-source`
+  (not committed) compiles the shipped `settings-dialog.cpp`,
+  `status-util.hpp`, `settings-source.c`, `settings.c`, `space.c`, `paths.c`
+  and `settings-clamp.c`, with OBS and the plugin host stubbed and the locale
+  read from `data/locale/en-US.ini`. The pre-fix run printed `manual 30 min:
+  "About 6.3 GB on disk for the manual settings ..."`. After the change the
+  harness, rebuilt against the working tree, printed manual 6.3 GiB, OBS
+  recording 1.3 GiB, recording at 10 min 0.4 GiB and streaming 9.0 GiB, plus
+  the status line `Buffering | 12:34 buffered | 6.32 GiB on disk`. The run
+  ended with `PASS: 0 failure(s)`. The harness fails any line that still
+  contains ` GB`. A second scratch program links OBS 33.0.1's own
+  `libobs/util/text-lookup.c` and reads the installed file, printing
+  `Status.Disk found=1 value=[%1 GiB on disk]` and `Disk.Estimate found=1
+  value=[About %1 GiB on disk for %3, and up to %2 GiB more while saving a
+  full window.]`.
+- Gates: Release and Debug builds with 0 warning lines and ctest 3/3 in both
+  configs. Logs are `%TEMP%\dsh-scratch\Disk-Replay-Buffer\gate-build-<cfg>.log`
+  and `gate-ctest-<cfg>.log`. No C or C++ source changed, so clang-format has
+  no new file, and CMakeLists.txt is untouched.
+- Rig: not re-run for this change. The gate and watch selftests do not read
+  either disk string, and the harness reads the same locale file through the
+  shipped dialog.
+- Docs: README and `docs/manual-tests.md` as above.
+
+## Buffer self-test fails when the buffer never runs (checkup 2026-12-10)
+
+- Finding: `selftest_worker()` (`src/plugin-main.c:266-273`, `:279`,
+  `:305-316` at HEAD) broke its 60 s wait for `RR_STATE_BUFFERING` on the
+  deadline without recording a failure, then started the run clock anyway. The
+  run-end code called `rr_engine_stop()` and treated
+  `rr_engine_wait_off(15000)` as the success test, and that call returns true at
+  once when the engine is already OFF (`src/plugin/engine.c:1758-1781`). A start
+  failure publishes OFF plus `last_error` (`fail_start`, `:592-603`), so a run
+  with an uncreatable buffer folder or a failing encoder waited out the gate,
+  ran the window against a dead engine and ended `selftest finished: ok buffer
+  ran Ns`. A buffer that died mid-run had the same ending: nothing sampled the
+  state during the run, and the stop of an OFF engine also reported success.
+- Fix: the gate records whether BUFFERING was reached. A failed start (OFF with
+  a non-empty `last_error`) ends the gate early rather than waiting the minute,
+  and a start still in flight after the 60 s deadline is stopped
+  (`src/plugin-main.c:284-298`, `:339-350`). Without BUFFERING the run fails
+  with `the buffer did not start: <reason>` or `the buffer did not reach
+  BUFFERING within 60 s`. During the run the 10 s status sample fails on OFF
+  with `the buffer stopped unexpectedly: <last_error>` (`:327-334`), and the
+  state is sampled once more before the stop request so an engine that died
+  between samples cannot pass as a clean stop (`:354-373`). The success path is
+  unchanged: BUFFERING reached, run window completed, stop and
+  `rr_engine_wait_off(15000)` succeed, `selftest finished: ok buffer ran Ns`.
+- Rig, Release DLL SHA256
+  `CC5C7478AC7F77B2610C822EFF0A9152289CC4148A372CA28D51605374636C45`:
+  - Pre-fix DLL (SHA256
+    `A7CA2BF271B8A37B92827596B319A6FF53772B6DC2B0D50846337412FB1C8818`,
+    built before this change), `RR_SELFTEST=buffer` run
+    `st-buffer-block-prefix` with `RR_SELFTEST_DIR` under a file so `os_mkdirs`
+    fails: `buffer error: could not create the buffer folder` at 15:48:11.611,
+    `selftest: t=0s state=0` at 15:49:11.652 after the 60 s wait, and
+    `selftest finished: ok buffer ran 10s` at 15:49:21.707. The bug.
+  - Final DLL, same setup (`st-buffer-block-final`): `buffer error: could not
+    create the buffer folder` at 15:51:19.984 and `selftest finished: failed the
+    buffer did not start: could not create the buffer folder` at 15:51:19.998,
+    14 ms later.
+  - Final DLL, normal run (`st-buffer-ok-fixed`, 20 s, media on channel 6):
+    `buffer started`, `selftest: t=0s state=2`, `t=10s state=2`, then
+    `selftest finished: ok buffer ran 20s`. The success path is unchanged.
+  - Final DLL, death mid-run (`st-buffer-kill-fixed`, 40 s): the test script
+    killed the run's own `obs-ffmpeg-mux.exe` child 355 ms after `buffer
+    started`.
+    `buffer error: the output stopped unexpectedly (code -8)` at 15:50:10.712,
+    the next sample read `state=0`, and the run ended `selftest finished:
+    failed the buffer stopped unexpectedly: the output stopped unexpectedly
+    (code -8)` at 15:50:20.420.
+- Regression on the same DLL: `RR_SELFTEST=gate` run `gate-agent29` ended
+  `selftest finished: ok gate mode` with all six checks ok and
+  `OBS_EXITED_CLEANLY`, and `RR_SELFTEST=watch` run `watch-agent29` ended
+  `selftest finished: ok watch mode` with `group=1 autostart=1 follow=1
+  follow-retry=1 background-away=1 kept-running-after-exit=1`. The shared
+  worker's save mode also passes: `RR_SELFTEST=save` run `save-agent29` (25 s,
+  saves at t=5 and t=15) ended `selftest finished: ok buffer ran 25s`, with
+  both clips written and `warnings=0`.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 `--dry-run --Werror` exit 0 on
+  `src/plugin-main.c`, gersemi 0.29.2 `--check CMakeLists.txt` exit 0.
+- Docs: no README or `docs/manual-tests.md` change. The self-test is a
+  developer hook and neither document describes its pass/fail criteria. The
+  WP3 and WP4 history above keeps its original `selftest finished` lines.
+
+## Self-test watchdog handle closed at unload (checkup 2026-12-10)
+
+- Finding: `CreateThread` owns a reference to the watchdog thread object, and
+  every self-test mode stored its handle in `g_st_thread`
+  (`src/plugin-main.c:1108`, `:1143`, `:1228`). `obs_module_unload` waited on
+  the handle and set the variable to NULL without a `CloseHandle`
+  (`:1395-1398` before this change), so a self-test session held one kernel
+  thread handle until the process exited. No `CloseHandle` for it existed
+  anywhere under `src/`.
+- Fix: the unload join closes the handle once the bounded wait returns
+  `WAIT_OBJECT_0` (`src/plugin-main.c:1398-1401`). A timed-out wait keeps the
+  handle to process exit, the rule `rr_engine_shutdown` uses, instead of
+  closing a handle whose thread may still be running. The failure paths in
+  `selftest_start` all return before `CreateThread`, so they have no handle to
+  close.
+- Proof from the deployed binary: Release DLL SHA256
+  `5D26EA58890F31BA571C75C6F52A4EDBE70AADB6FD0B9989B4F84AD26324F3F7`,
+  `dumpbin /disasm`, `obs_module_unload` at RVA `0x12360`: `mov edx,1F40h`
+  (8000 ms), `call [__imp_WaitForSingleObject]`, `test eax,eax` with a `jne`
+  that skips the close, then `call [__imp_CloseHandle]` and the global set to
+  0 before `rr_engine_shutdown`. The Debug DLL shows the same sequence
+  (`CloseHandle` at `0x18002EF3D`).
+- Rig: `RR_SELFTEST=gate` run `gate-handle-r1` ended `selftest finished: ok
+  gate mode` at 16:01:55.343 with all six checks ok, then `plugin unloaded` at
+  16:01:56.271 and `OBS_EXITED_CLEANLY`. `RR_SELFTEST=watch` run
+  `watch-handle-r1` ended `selftest finished: ok watch mode` at 16:02:43.132
+  with `group=1 autostart=1 follow=1 follow-retry=1 background-away=1
+  kept-running-after-exit=1`, then `plugin unloaded` at 16:02:43.596 and
+  `OBS_EXITED_CLEANLY`. Both OBS logs end with the stock `Number of memory
+  leaks: 1`, the same as the earlier `gate-agent29` and `watch-agent29` runs.
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 `--dry-run --Werror` exit 0 on
+  `src/plugin-main.c`, gersemi 0.29.2 `--check CMakeLists.txt` exit 0.
+- Docs: no README or `docs/manual-tests.md` change. The handle is internal and
+  neither document describes it.
+
+## Malformed Extra encoder settings are refused or warned (checkup 2026-12-10)
+
+- Finding: the dialog saved whatever text was in the Extra encoder settings box
+  (`collect()` copied it into `cfg.extra_encoder_settings` and `apply()` never
+  parsed it). The engine then merged it only when
+  `obs_data_create_from_json` succeeded and had no `else`
+  (`src/plugin/engine.c:406-412` at the checkup's HEAD), while the clamp only
+  replaced a truly empty string with `{}` (`src/plugin/settings.c:86-87`). The
+  libobs parser logged its own `obs-data.c: Failed reading json string` line,
+  but nothing named the setting, so the value was saved and dropped at every
+  buffer start with no user-visible reason.
+- Fix: `extra_json_problem()` (`src/ui/settings-dialog.cpp:77-115`) checks the
+  box on Apply. Qt reports the syntax error with its line and column, the root
+  must be one JSON object, and a last `obs_data_create_from_json` call (the
+  parser the engine uses, which rejects duplicate keys and a byte-order mark
+  that Qt accepts) decides what OBS will actually accept. `apply()` refuses
+  before `rr_plugin_set_settings` (`:654-660`) with `Error.ExtraJson`,
+  `Error.ExtraJsonAt`, `Error.ExtraJsonObject` or `Error.ExtraJsonRejected`
+  (`data/locale/en-US.ini:89-92`). A blank or whitespace-only box stores `{}`
+  (`:571-576`), and valid text is stored unchanged, so the setting stays a raw
+  string. `create_video_encoder()` now logs
+  `engine: extra encoder settings are not valid JSON, ignoring them for encoder
+  <id>` on a parse failure (`src/plugin/engine.c:438-450`) and still starts the
+  buffer: a hand-edited settings.json warns, it never blocks buffering.
+- Deterministic check: a Qt harness in `%TEMP%\dsh-scratch\extra-json` (not
+  committed) compiles the shipped `settings-dialog.cpp` with the OBS host
+  stubbed and its `obs_data_create_from_json` implemented with jansson and
+  `JSON_REJECT_DUPLICATES`, the call `obs-data.c:611` makes. Fixed dialog: 31
+  checks, `PASS: 0 failure(s)`. It covers a trailing comma (the message names
+  the line and `object is missing after a comma`), an unterminated object
+  (`unterminated object`), plain text (`illegal value`), an array root (object
+  message) and a null root (Qt's illegal-value message), duplicate keys and a
+  pasted byte-order mark (OBS parser
+  message), blank and whitespace-only text stored as `{}`, and valid text with
+  surrounding spaces stored byte for byte. The pre-fix copy from
+  `git show HEAD:src/ui/settings-dialog.cpp` fails 19 of the same checks: it
+  saves every malformed value and the whitespace-only text.
+- Rig, production path (no self-test hook): a settings.json with `autostart`
+  on, `video_encoder` `obs_x264` and `extra_encoder_settings` set to
+  `{"preset": "slow",`. Pre-fix Release DLL SHA256
+  `5D26EA58890F31BA571C75C6F52A4EDBE70AADB6FD0B9989B4F84AD26324F3F7`, run
+  `extra-json-pre`: `obs-data.c: [obs_data_create_from_json] Failed reading
+  json string (1): string or '}' expected near end of file`, then `buffer
+  started`, and no plugin warning naming the setting. Fixed Release DLL SHA256
+  `50767BC6B843CF6116D94A2BE517C86B60C6871914DF9FD4E3523C8C8AA47C3D`, run
+  `extra-json-fix`: the same obs-data line, then
+  `engine: extra encoder settings are not valid JSON, ignoring them for
+  encoder obs_x264`, then `buffer started` (the buffer runs). Both runs closed
+  politely (`OBS_EXITED_CLEANLY`).
+- Gates: Release and Debug builds with 0 warning lines, ctest 3/3 in both
+  configs, clang-format 19.1.1 `--dry-run --Werror` exit 0 (then `-i`, no
+  change) on `engine.c` and `settings-dialog.cpp`, gersemi 0.29.2 `--check
+  CMakeLists.txt` exit 0.
+- Docs: the README Extra encoder settings row states the Apply refusal and the
+  start warning, and `docs/manual-tests.md` has a matching check.

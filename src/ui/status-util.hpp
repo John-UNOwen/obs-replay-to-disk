@@ -52,11 +52,26 @@ inline QString rr_status_first_line(const struct rr_status &st)
 	return line;
 }
 
-/* State line, plus a last-saved line and a last-error line when set. */
+/* Save is offered only when the engine's own gate accepts it. */
+inline bool rr_save_available(const struct rr_status &st)
+{
+	return st.state == RR_STATE_BUFFERING && st.can_save;
+}
+
+/* The buffer runs but no closed segment exists yet: say why Save is off. */
+inline bool rr_save_waiting(const struct rr_status &st)
+{
+	return st.state == RR_STATE_BUFFERING && !st.can_save;
+}
+
+/* State line, plus a "nothing buffered yet" note and the last saved/error
+ * lines when set. */
 inline QStringList rr_status_lines(const struct rr_status &st)
 {
 	QStringList out;
 	out << rr_status_first_line(st);
+	if (rr_save_waiting(st))
+		out << rr_qtext("Status.NothingBuffered");
 	if (st.last_saved[0])
 		out << rr_qtext("Status.LastSaved").arg(QString::fromUtf8(st.last_saved));
 	if (st.last_error[0])

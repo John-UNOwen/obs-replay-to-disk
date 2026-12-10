@@ -91,6 +91,9 @@ static HANDLE g_thread;
 static volatile LONG g_quit;          /* QUIT requested (atomic) */
 static volatile LONG g_save_cancel;   /* a video reset cancels the running save (B8/D16) */
 static volatile LONG g_shutting_down; /* rr_engine_shutdown has begun: public entry points no-op */
+/* Live value of the save-sound setting: a refused save fires the error beep
+ * before any session has copied its config (default on, like the setting). */
+static volatile LONG g_save_sound = 1;
 static bool g_inited, g_shutdown_done;
 
 /* ------------------------------------------------------ worker-only state */
@@ -111,6 +114,9 @@ static struct {
 	bool stop_seen; /* OUTPUT_STOPPED arrived */
 
 	uint64_t last_save_end_ns; /* end of the footage the last save wrote (scope since_last_save; 0 = nothing yet) */
+	/* last_error was set by a SAVE that could not run: a later successful save
+	 * clears it, while buffer errors keep their own lifetime (until a start). */
+	bool save_refusal_error;
 
 	char pending_del[RR_PENDING_DELETES][RR_PATHLEN]; /* failed prunes, retried on idle (5.4) */
 	size_t pending_del_count;
@@ -132,6 +138,7 @@ static void stop_session(bool force, bool stop_seen);
 static bool wait_output_stopped(unsigned long timeout_ms);
 static void handle_boundary(const char *path, uint64_t t_ns);
 static void handle_save(void);
+static bool save_has_data(void);
 static void on_file_changed(void *data, calldata_t *cd);
 static void on_output_stopped(void *data, calldata_t *cd);
 
@@ -179,10 +186,15 @@ static void publish_state(int state)
 {
 	s.state = state; /* worker-owned mirror */
 
+	const bool can_save = state == RR_STATE_BUFFERING && save_has_data();
+
 	EnterCriticalSection(&st_cs);
 	g_status.state = state;
-	if (state == RR_STATE_STARTING)
+	g_status.can_save = can_save;
+	if (state == RR_STATE_STARTING) {
 		g_status.last_error[0] = 0; /* a new attempt clears the old error */
+		s.save_refusal_error = false;
+	}
 	if (state == RR_STATE_OFF) {
 		g_status.buffered_sec = 0;
 		g_status.buffer_bytes = 0;
@@ -210,6 +222,8 @@ static const char *state_name(int state)
 
 static void publish_status_values(void)
 {
+	const bool can_save = s.state == RR_STATE_BUFFERING && save_has_data();
+
 	EnterCriticalSection(&st_cs);
 	if (s.ledger) {
 		g_status.buffered_sec = rr_ledger_buffered_sec(s.ledger, os_gettime_ns());
@@ -218,6 +232,7 @@ static void publish_status_values(void)
 		g_status.buffered_sec = 0;
 		g_status.buffer_bytes = 0;
 	}
+	g_status.can_save = can_save;
 	LeaveCriticalSection(&st_cs);
 }
 
@@ -226,6 +241,23 @@ static void set_error(const char *text)
 	EnterCriticalSection(&st_cs);
 	snprintf(g_status.last_error, sizeof(g_status.last_error), "%s", text ? text : "");
 	LeaveCriticalSection(&st_cs);
+}
+
+/* A save error the next successful save replaces: a fixed "nothing buffered
+ * yet" must not survive the clip it later describes. */
+static void set_save_error(const char *text)
+{
+	set_error(text);
+	s.save_refusal_error = true;
+}
+
+/* A SAVE that cannot run says so where the UI shows it (Last error) and plays
+ * the save-failure sound, like a failed remux (5.8). */
+static void refuse_save(const char *reason)
+{
+	set_save_error(reason);
+	if (InterlockedCompareExchange(&g_save_sound, 0, 0) != 0)
+		rr_play_save_sound(false);
 }
 
 /* --------------------------------------------------------- folder helpers */
@@ -408,6 +440,12 @@ static obs_encoder_t *create_video_encoder(const char *id, const struct rr_confi
 		if (extra) {
 			obs_data_apply(vs, extra);
 			obs_data_release(extra);
+		} else {
+			/* The dialog refuses this text on Apply, so it comes from a
+			 * hand-edited settings.json (D15). obs_data logged the parser
+			 * line already. Name the setting that was dropped. */
+			obs_log(LOG_WARNING,
+				"engine: extra encoder settings are not valid JSON, ignoring them for encoder %s", id);
 		}
 	}
 
@@ -990,25 +1028,20 @@ static size_t queue_count(void)
 	return n;
 }
 
-static uint64_t last_closed_end(void)
+/* The save gate the UI reads: a closed run exists. The scope may still leave
+ * nothing new ("since last save"), and the engine answers that press with
+ * feedback; the button only waits for the first readable footage. */
+static bool save_has_data(void)
 {
-	uint64_t end = 0;
-	const size_t n = rr_ledger_count(s.ledger);
-	for (size_t i = 0; i < n; i++) {
-		struct rr_segment_info seg;
-		if (!rr_ledger_get(s.ledger, i, &seg))
-			continue;
-		if (seg.closed && seg.end_ns > end)
-			end = seg.end_ns;
-	}
-	return end;
+	if (s.state != RR_STATE_BUFFERING || !s.ledger)
+		return false;
+	return rr_window_saveable(s.ledger, s.cfg.buffer_seconds, 0, RR_MAX_SAVE_SEGS);
 }
 
-/* Commands that arrive while SAVING are resolved now, not by the main loop:
- * a second SAVE is ignored with a log line (5.3, "accepted only in
- * BUFFERING"); STOP stays queued and runs when the save ends (5.3); other
- * commands go back to the queue tail in order. Call while state == SAVING. */
-static void sweep_save_queue(void)
+/* Commands that arrived while SAVING: a second SAVE is ignored with a log line
+ * (5.3), STOP runs when the save ends, others go back to the queue tail in
+ * order. save_ok keeps a failed save's Last error from being overwritten. */
+static void sweep_save_queue(bool save_ok)
 {
 	size_t n = queue_count();
 	for (size_t i = 0; i < n; i++) {
@@ -1016,9 +1049,13 @@ static void sweep_save_queue(void)
 		if (!dequeue_cmd(&cmd))
 			break;
 		switch (cmd.type) {
-		case CMD_SAVE:
-			obs_log(LOG_INFO, "engine: SAVE ignored (saving)");
+		case CMD_SAVE: {
+			const char *reason = "a save was already running, so nothing new was started";
+			obs_log(LOG_INFO, "engine: SAVE ignored (saving): %s", reason);
+			if (save_ok)
+				refuse_save(reason);
 			break;
+		}
 		case CMD_START:
 			obs_log(LOG_INFO, "engine: START ignored (saving)");
 			if (cmd.cfg)
@@ -1060,9 +1097,12 @@ static void save_drain(uint64_t t_req, uint64_t *window_end, bool *stopped)
 					finished = true;
 				}
 				break;
-			case CMD_SAVE:
-				obs_log(LOG_INFO, "engine: SAVE ignored (saving)");
+			case CMD_SAVE: {
+				const char *reason = "a save is already running";
+				obs_log(LOG_INFO, "engine: SAVE ignored (saving): %s", reason);
+				refuse_save(reason);
 				break;
+			}
 			case CMD_STOP:
 			case CMD_FORCE_STOP:
 				/* Parked: runs when the save ends. A STOP past the
@@ -1143,7 +1183,10 @@ static int claim_if_free(void *user, const char *candidate)
 static bool build_final_path(const char *out_dir, const char *fmt, char *final_path, size_t sz, char *stem,
 			     size_t stem_sz, int *next_n)
 {
-	char *fname = os_generate_formatted_filename("mp4", false, fmt);
+	/* Spaces stay: OBS's own filename generator keeps them unless its
+	 * per-output "without spaces" option is set, and the dialog and docs
+	 * promise a format's spaces. */
+	char *fname = os_generate_formatted_filename("mp4", true, fmt);
 	if (fname && !rr_paths_is_safe_filename(fname)) {
 		obs_log(LOG_WARNING,
 			"engine: filename_format produced the unsafe name \"%s\", using the default format", fname);
@@ -1151,7 +1194,7 @@ static bool build_final_path(const char *out_dir, const char *fmt, char *final_p
 		fname = NULL;
 	}
 	if (!fname)
-		fname = os_generate_formatted_filename("mp4", false, RR_FILENAME_FMT_DEFAULT);
+		fname = os_generate_formatted_filename("mp4", true, RR_FILENAME_FMT_DEFAULT);
 	if (!fname)
 		return false;
 	snprintf(final_path, sz, "%s\\%s", out_dir, fname);
@@ -1208,14 +1251,36 @@ static bool rename_part_exclusive(const char *part_path, char *final_path, size_
 	return true;
 }
 
+/* The Last error text for a SAVE refused in these states. Shutdown is the one
+ * refusal left without feedback: OBS is tearing its UI down. */
+static const char *save_state_reason(int state)
+{
+	switch (state) {
+	case RR_STATE_OFF:
+		return "the buffer is not running, nothing was saved";
+	case RR_STATE_STARTING:
+		return "the buffer is still starting, nothing was saved";
+	case RR_STATE_SAVING:
+		return "a save is already running";
+	case RR_STATE_STOPPING:
+		return "the buffer is stopping, nothing was saved";
+	default:
+		return "the buffer cannot save right now";
+	}
+}
+
 static void handle_save(void)
 {
 	if (s.state != RR_STATE_BUFFERING) {
-		obs_log(LOG_INFO, "engine: SAVE ignored (state %s)", state_name(s.state));
+		const char *reason = save_state_reason(s.state);
+		obs_log(LOG_INFO, "engine: SAVE ignored (state %s): %s", state_name(s.state), reason);
+		refuse_save(reason);
 		return;
 	}
 	if (!s.out || !s.ledger) {
-		obs_log(LOG_INFO, "engine: SAVE ignored (buffer not running)");
+		const char *reason = save_state_reason(RR_STATE_OFF);
+		obs_log(LOG_INFO, "engine: SAVE ignored (buffer not running): %s", reason);
+		refuse_save(reason);
 		return;
 	}
 	if (InterlockedCompareExchange(&g_quit, 0, 0) != 0) {
@@ -1244,7 +1309,7 @@ static void handle_save(void)
 		return; /* the stop sequence ran; the save is done (state OFF) */
 
 	if (window_end == 0)
-		window_end = last_closed_end(); /* timeout path (5.6 step 4) */
+		window_end = rr_window_last_closed_end(s.ledger); /* timeout path (5.6 step 4) */
 
 	int sel_count = 0;
 	bool pinned = false;
@@ -1259,13 +1324,19 @@ static void handle_save(void)
 	/* Steps 4-5: window, selection, pins */
 	if (window_end == 0) {
 		counted_fail = true;
-		rerr[0] = 0;
+		/* The first segment has not closed yet: nothing is readable. */
+		snprintf(rerr, sizeof(rerr), "nothing buffered yet");
 	} else {
 		const uint64_t lse = s.cfg.save_scope == RR_SCOPE_SINCE_LAST_SAVE ? s.last_save_end_ns : 0;
 		struct rr_window w;
 		if (!rr_window_select(s.ledger, window_end, s.cfg.buffer_seconds, lse, &w)) {
 			counted_fail = true;
-			rerr[0] = 0;
+			/* No closed segment at all (the first one is still held), or
+			 * "since last save" with nothing closed after the last save. */
+			if (rr_window_last_closed_end(s.ledger) == 0)
+				snprintf(rerr, sizeof(rerr), "nothing buffered yet");
+			else
+				snprintf(rerr, sizeof(rerr), "nothing new buffered since the last save");
 		} else if (w.count > RR_MAX_SAVE_SEGS) {
 			snprintf(rerr, sizeof(rerr), "%d segments exceed the save limit of %d", w.count,
 				 RR_MAX_SAVE_SEGS);
@@ -1381,6 +1452,13 @@ static void handle_save(void)
 						if (res.skipped_tail)
 							obs_log(LOG_WARNING,
 								"engine: save: the unreadable last segment was skipped");
+
+						/* The clip exists now: a refusal shown before it (no
+						 * closed segment yet, buffer off) is stale. */
+						if (s.save_refusal_error) {
+							set_error("");
+							s.save_refusal_error = false;
+						}
 					} else {
 						os_unlink(part_path); /* D13: the caller deletes the part */
 						if (s.cfg.save_sound)
@@ -1395,17 +1473,18 @@ static void handle_save(void)
 	if (pinned)
 		rr_ledger_unpin(s.ledger, save_idx, (size_t)sel_count);
 	publish_state(RR_STATE_BUFFERING);
-	sweep_save_queue(); /* saves enqueued while SAVING are ignored now (5.3) */
-	prune();            /* resumes pruning; the backlog from the pause goes now */
+	sweep_save_queue(ok); /* saves enqueued while SAVING are ignored now (5.3) */
+	prune();              /* resumes pruning; the backlog from the pause goes now */
 
 	if (!ok) {
 		if (counted_fail) {
-			obs_log(LOG_INFO, "nothing to save");
+			obs_log(LOG_INFO, "nothing to save: %s", rerr);
+			refuse_save(rerr);
 		} else {
 			if (InterlockedCompareExchange(&g_save_cancel, 0, 0) != 0)
 				obs_log(LOG_INFO, "engine: save cancelled (a video reset asked for it)");
 			obs_log(LOG_INFO, "save failed: %s", rerr);
-			set_error(rerr);
+			set_save_error(rerr);
 		}
 	}
 }
@@ -1641,6 +1720,7 @@ void rr_engine_start(const struct rr_config *cfg)
 		return;
 	}
 	*cmd.cfg = *cfg;
+	rr_engine_set_save_sound(cfg->save_sound); /* the snapshot also covers the refusal beep */
 	enqueue_cmd(&cmd);
 }
 
@@ -1664,6 +1744,11 @@ void rr_engine_save(void)
 	struct rr_cmd cmd = {0};
 	cmd.type = CMD_SAVE;
 	enqueue_cmd(&cmd);
+}
+
+void rr_engine_set_save_sound(bool on)
+{
+	InterlockedExchange(&g_save_sound, on ? 1 : 0);
 }
 
 void rr_engine_selftest_reference(const char *out_dir)

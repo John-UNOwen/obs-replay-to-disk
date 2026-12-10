@@ -2,9 +2,10 @@
  * Every 5.8 setting gets a widget; the status line refreshes from
  * rr_engine_get_status on a 500 ms QTimer; the buffer folder is validated
  * with rr_paths_check_buffer_dir (core/paths) against the effective output
- * folder, the output folder with rr_paths_check_output_dir; the disk line comes
- * from rr_space_estimate_bytes (core/space) with the total bitrate (50 Mbps
- * assumed for constant quality, 5.5 step 3);
+ * folder, the output folder with rr_paths_check_output_dir, and the extra
+ * encoder settings with the obs_data parser the engine uses; the disk line
+ * comes from rr_space_estimate_bytes (core/space) with the total bitrate of the
+ * selected settings source (50 Mbps assumed for constant quality, 5.5 step 3);
  * applying changed settings while the buffer runs offers a restart.
  * Persisting goes through rr_plugin_set_settings -> rr_settings_save
  * (settings.c, clamped via core/settings-clamp). Everything here runs on the
@@ -18,12 +19,15 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDir>
 #include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -40,6 +44,7 @@
 
 #include "plugin/engine.h"
 #include "plugin/plugin-ui.h"
+#include "plugin/settings-source.h"
 #include "core/paths.h"
 #include "core/settings-clamp.h"
 #include "core/space.h"
@@ -51,7 +56,7 @@ static ReplayToDiskDialog *g_dialog = nullptr;
 /* The widgets carry in-range values (spin ranges, 30..1800 length), so only
  * the free-text fields can differ from the saved copy after a clamp.
  * watch_source_name is deliberately NOT compared: it is a display-only
- * "Scene/Name" label re-collected from OBS's live scene tree on every
+ * "Scene/Group/Name" label re-collected from OBS's live scene tree on every
  * collect(), while the persisted copy carries the name at the last save. The
  * follow source's identity is watch_source_id (uuid-stable across renames), so
  * renaming the source or its scene in OBS must not read as a settings change
@@ -67,6 +72,46 @@ static bool config_equal(const struct rr_config &a, const struct rr_config &b)
 	       a.audio_bitrate_kbps == b.audio_bitrate_kbps && a.save_sound == b.save_sound &&
 	       a.watch_autostart == b.watch_autostart && a.watch_follow == b.watch_follow &&
 	       strcmp(a.watch_names, b.watch_names) == 0 && strcmp(a.watch_source_id, b.watch_source_id) == 0;
+}
+
+/* The engine merges this text with obs_data_apply and ignores it when
+ * obs_data_create_from_json fails. Apply uses the same parser, so text that
+ * would be dropped at the next start is refused. Blank means no extra settings. */
+static QString extra_json_problem(const QString &text)
+{
+	if (text.trimmed().isEmpty())
+		return QString();
+
+	const QByteArray bytes = text.toUtf8();
+	QJsonParseError err;
+	const QJsonDocument doc = QJsonDocument::fromJson(bytes, &err);
+	if (err.error != QJsonParseError::NoError) {
+		/* Qt's offset is a byte index into the UTF-8 text, so decode the
+		 * prefix first to report a character column. */
+		const QString before = QString::fromUtf8(bytes.left(err.offset));
+		int line = 1;
+		int column = 1;
+		for (const QChar ch : before) {
+			if (ch == QLatin1Char('\n')) {
+				line++;
+				column = 1;
+			} else {
+				column++;
+			}
+		}
+		return rr_qtext("Error.ExtraJson")
+			.arg(rr_qtext("Error.ExtraJsonAt").arg(line).arg(column).arg(err.errorString()));
+	}
+	if (!doc.isObject())
+		return rr_qtext("Error.ExtraJsonObject");
+
+	/* Qt accepts duplicate keys and a byte-order mark, OBS's jansson parser
+	 * rejects both. Confirm with the parser the engine uses. */
+	obs_data_t *parsed = obs_data_create_from_json(bytes.constData());
+	if (!parsed)
+		return rr_qtext("Error.ExtraJsonRejected");
+	obs_data_release(parsed);
+	return QString();
 }
 
 ReplayToDiskDialog::ReplayToDiskDialog(QWidget *parent) : QDialog(parent)
@@ -103,10 +148,12 @@ void ReplayToDiskDialog::build_ui()
 	root->addLayout(controlRow);
 
 	m_statusLine = new QLabel(this);
+	m_hintLine = new QLabel(this);
 	m_savedLine = new QLabel(this);
 	m_errorLine = new QLabel(this);
 	m_errorLine->setStyleSheet("color: #c03030;");
-	for (QLabel *label : {m_statusLine, m_savedLine, m_errorLine}) {
+	m_hintLine->setStyleSheet("color: #808080;");
+	for (QLabel *label : {m_statusLine, m_hintLine, m_savedLine, m_errorLine}) {
 		label->setTextInteractionFlags(Qt::TextSelectableByMouse);
 		label->setWordWrap(false);
 		root->addWidget(label);
@@ -223,6 +270,10 @@ void ReplayToDiskDialog::build_ui()
 	m_watchSource = new QComboBox(watchBox);
 	watchForm->addRow(new QLabel(rr_qtext("Watch.Source")), m_watchSource);
 	watchCol->addLayout(watchForm);
+	auto *watchHint = new QLabel(rr_qtext("Watch.Hint"), watchBox);
+	watchHint->setWordWrap(true);
+	watchHint->setStyleSheet("color: #808080;");
+	watchCol->addWidget(watchHint);
 	root->addWidget(watchBox);
 
 	auto *buttons =
@@ -238,7 +289,9 @@ void ReplayToDiskDialog::build_ui()
 	connect(buttons->button(QDialogButtonBox::Apply), &QAbstractButton::clicked, this, [this]() { apply(); });
 	root->addWidget(buttons);
 
-	/* keeps the disk line and the enabled rate-control field live */
+	/* Refreshes the disk estimate only. Clamping and writing both spins back
+	 * per keystroke would replace the line edit text: at either edge the first
+	 * typed digit is already out of range. apply() commits the clamp. */
 	connect(m_minutes, &QSpinBox::valueChanged, this, [this](int) { on_length_changed(); });
 	connect(m_seconds, &QSpinBox::valueChanged, this, [this](int) { on_length_changed(); });
 	connect(m_bitrate, &QSpinBox::valueChanged, this, [this](int) { update_disk_line(); });
@@ -321,8 +374,9 @@ void ReplayToDiskDialog::populate_encoders(const char *current)
 	m_encoder->setCurrentIndex(idx < 0 ? 0 : idx);
 }
 
-/* minutes + seconds are the same value (30..1800 s, clamped through the same
- * helper settings.c uses). */
+/* Write both spins from one total (30..1800 s, clamped through the same helper
+ * settings.c uses). reload() and normalize_length() call this, never a
+ * keystroke. */
 void ReplayToDiskDialog::set_buffer_seconds(int total_sec)
 {
 	m_bufferSeconds = rr_settings_clamp_window_sec(total_sec);
@@ -332,11 +386,20 @@ void ReplayToDiskDialog::set_buffer_seconds(int total_sec)
 	m_syncingLength = false;
 }
 
+/* Commit the pair at Apply/OK: clamp into 30..1800 and show the result in both
+ * boxes. Doing this per keystroke swallowed the digits being typed. */
+void ReplayToDiskDialog::normalize_length()
+{
+	set_buffer_seconds(m_minutes->value() * 60 + m_seconds->value());
+}
+
 void ReplayToDiskDialog::on_length_changed()
 {
 	if (m_syncingLength)
 		return;
-	set_buffer_seconds(m_minutes->value() * 60 + m_seconds->value());
+	/* The stored total stays clamped for the estimate. The boxes keep what
+	 * was typed until apply() commits it. */
+	m_bufferSeconds = rr_settings_clamp_window_sec(m_minutes->value() * 60 + m_seconds->value());
 	update_disk_line();
 }
 
@@ -370,10 +433,12 @@ void ReplayToDiskDialog::update_source_enabled()
 	for (int i = 0; i < 6; i++)
 		m_tracks[i]->setEnabled(manual);
 	update_rc_enabled();
+	update_disk_line(); /* the estimate must follow the source choice too */
 }
 
-/* window_capture/game_capture sources across all scenes, for the follow
- * picker. Row 0 is "none"; m_watch_srcs stays index-aligned with the combo. */
+/* window_capture/game_capture sources across all scenes and groups, for the
+ * follow picker. Row 0 is "none"; m_watch_srcs stays index-aligned with the
+ * combo. */
 static void collect_watch_src(void *data, const char *uuid, const char *display)
 {
 	auto *pairs = static_cast<QVector<QPair<QString, QString>> *>(data);
@@ -504,7 +569,10 @@ void ReplayToDiskDialog::collect(struct rr_config *cfg) const
 	cfg->rate_control = m_rateControl->currentData().toInt();
 	cfg->bitrate_kbps = m_bitrate->value();
 	cfg->cq_level = m_cq->value();
-	const QByteArray extra = m_extra->toPlainText().toUtf8();
+	/* A blank box means no extra settings, the same "{}" the clamp writes
+	 * for an empty value, so store that form and the engine skips the parse. */
+	const QString extra_text = m_extra->toPlainText();
+	const QByteArray extra = extra_text.trimmed().isEmpty() ? QByteArrayLiteral("{}") : extra_text.toUtf8();
 	snprintf(cfg->extra_encoder_settings, sizeof(cfg->extra_encoder_settings), "%s", extra.constData());
 	cfg->audio_tracks = track_mask();
 	cfg->audio_bitrate_kbps = m_audioBitrate->value();
@@ -524,17 +592,29 @@ void ReplayToDiskDialog::collect(struct rr_config *cfg) const
 			have_src ? m_watch_srcs[row].second.toUtf8() : QByteArray());
 }
 
+/* The start path resolves the selected OBS source before the engine preflight,
+ * so the estimate resolves the same local copy. No engine, no saved settings. */
 void ReplayToDiskDialog::update_disk_line()
 {
 	struct rr_config cfg;
 	collect(&cfg);
+	if (cfg.settings_source != RR_SOURCE_MANUAL)
+		rr_settings_resolve_source_quiet(&cfg);
 	const int64_t est = rr_space_estimate_bytes(rr_config_total_bitrate_kbps(&cfg), cfg.buffer_seconds);
 	const double gb = (double)est / (1024.0 * 1024.0 * 1024.0);
-	m_diskLine->setText(rr_qtext("Disk.Estimate").arg(gb, 0, 'f', 1).arg(gb, 0, 'f', 1));
+	const QString source = cfg.settings_source == RR_SOURCE_STREAMING
+				       ? rr_qtext("Source.Streaming")
+				       : (cfg.settings_source == RR_SOURCE_RECORDING ? rr_qtext("Source.Recording")
+										     : rr_qtext("Disk.SourceManual"));
+	m_diskLine->setText(rr_qtext("Disk.Estimate").arg(gb, 0, 'f', 1).arg(gb, 0, 'f', 1).arg(source));
 }
 
 bool ReplayToDiskDialog::apply()
 {
+	/* The boxes can hold a temporarily out-of-range pair while the user is
+	 * typing (see build_ui), so commit the clamp before anything reads it. */
+	normalize_length();
+
 	struct rr_config cfg;
 	collect(&cfg);
 
@@ -568,6 +648,14 @@ bool ReplayToDiskDialog::apply()
 		QMessageBox::warning(
 			this, windowTitle(),
 			rr_qtext("Error.FieldTooLong").arg(field).arg(over_bytes).arg((qlonglong)(over_cap - 1)));
+		return false;
+	}
+
+	/* The engine merges only valid JSON and drops the rest. Refuse a value
+	 * that it would ignore at the next buffer start. */
+	const QString extra_problem = extra_json_problem(m_extra->toPlainText());
+	if (!extra_problem.isEmpty()) {
+		QMessageBox::warning(this, windowTitle(), extra_problem);
 		return false;
 	}
 
@@ -625,6 +713,20 @@ bool ReplayToDiskDialog::apply()
 		return false;
 	}
 
+	/* An enabled watcher toggle with an empty parsed name list, or Follow
+	 * without a picked source, no-ops on every tick (process-watch.cpp
+	 * watch_tick). Refuse before saving, so nothing inert is stored. */
+	if (cfg.watch_autostart || cfg.watch_follow) {
+		if (rr_process_watch_name_count(cfg.watch_names) == 0) {
+			QMessageBox::warning(this, windowTitle(), rr_qtext("Error.WatchNamesEmpty"));
+			return false;
+		}
+	}
+	if (cfg.watch_follow && !cfg.watch_source_id[0]) {
+		QMessageBox::warning(this, windowTitle(), rr_qtext("Error.WatchNoSource"));
+		return false;
+	}
+
 	struct rr_status st;
 	rr_engine_get_status(&st);
 	const bool active = (st.state != RR_STATE_OFF);
@@ -643,7 +745,8 @@ bool ReplayToDiskDialog::apply()
 		if (ans == QMessageBox::Yes) {
 			rr_plugin_stop();
 			if (rr_plugin_wait_off(6000)) {
-				rr_plugin_start();
+				if (rr_plugin_start() == RR_START_REFUSED_RECORDING)
+					show_notice(rr_qtext("Start.RecordingBlocked"));
 			} else {
 				/* Not OFF yet (a save in flight parks the STOP, a slow stop
 				 * can outlast 6 s): the engine would drop this START as
@@ -664,10 +767,23 @@ void ReplayToDiskDialog::on_start_stop()
 {
 	struct rr_status st;
 	rr_engine_get_status(&st);
-	if (st.state == RR_STATE_OFF)
-		rr_plugin_start();
-	else
+	if (st.state == RR_STATE_OFF) {
+		/* OBS adds the dock hidden, so show the reason here, where the
+		 * button was pressed. */
+		if (rr_plugin_start() == RR_START_REFUSED_RECORDING)
+			show_notice(rr_qtext("Start.RecordingBlocked"));
+	} else {
 		rr_plugin_stop();
+	}
+	refresh_status();
+}
+
+/* The refusal is transient like the dock flash: 8 s, then the real last
+ * error takes the line back. */
+void ReplayToDiskDialog::show_notice(const QString &msg)
+{
+	m_notice = msg;
+	m_noticeUntil = QDateTime::currentMSecsSinceEpoch() + 8000;
 	refresh_status();
 }
 
@@ -677,14 +793,23 @@ void ReplayToDiskDialog::refresh_status()
 	rr_engine_get_status(&st);
 
 	m_statusLine->setText(rr_status_first_line(st));
+	m_hintLine->setText(rr_save_waiting(st) ? rr_qtext("Status.NothingBuffered") : QString());
 	m_savedLine->setText(st.last_saved[0] ? rr_qtext("Status.LastSaved").arg(QString::fromUtf8(st.last_saved))
 					      : QString());
-	m_errorLine->setText(st.last_error[0] ? rr_qtext("Status.LastError").arg(QString::fromUtf8(st.last_error))
-					      : QString());
+	/* A refusal only makes sense while the buffer is off: a later start
+	 * clears the line instead of holding a stale error for 8 s. */
+	if (st.state != RR_STATE_OFF)
+		m_notice.clear();
+	QString error;
+	if (!m_notice.isEmpty() && QDateTime::currentMSecsSinceEpoch() < m_noticeUntil)
+		error = m_notice;
+	else if (st.last_error[0])
+		error = rr_qtext("Status.LastError").arg(QString::fromUtf8(st.last_error));
+	m_errorLine->setText(error);
 
 	const bool off = (st.state == RR_STATE_OFF);
 	m_startStop->setText(off ? rr_qtext("Button.Start") : rr_qtext("Button.Stop"));
-	m_saveBtn->setEnabled(st.state == RR_STATE_BUFFERING);
+	m_saveBtn->setEnabled(rr_save_available(st));
 }
 
 /* ------------------------------------------------------------- registration */
@@ -708,4 +833,14 @@ extern "C" void rr_settings_dialog_uninstall(void)
 {
 	delete g_dialog; /* the destructor clears the global; null delete is fine */
 	g_dialog = nullptr;
+}
+
+/* The hotkey path: a visible dialog shows the refusal inline and reports that
+ * it did; a closed one leaves it to the tray notification. */
+extern "C" bool rr_settings_dialog_notice(const char *msg)
+{
+	if (!g_dialog || !g_dialog->isVisible() || !msg || !*msg)
+		return false;
+	g_dialog->show_notice(QString::fromUtf8(msg));
+	return true;
 }

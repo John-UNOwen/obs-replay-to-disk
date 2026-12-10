@@ -36,10 +36,12 @@ private:
 
 extern "C" {
 
-/* obs_frontend_add_dock_by_id / remove at module load/unload. UI thread. */
+/* obs_frontend_add_dock_by_id at module load, remove in the EXIT event or at
+ * module unload. UI thread. */
 void rr_status_dock_install(void);
 void rr_status_dock_uninstall(void);
 
-/* Show msg as an extra dock line for 8 s (UI thread). */
+/* Show msg as an extra dock line for up to 8 s (UI thread). A buffer start
+ * clears it early: a refusal is only true while the buffer is off. */
 void rr_status_dock_flash(const char *msg);
 }

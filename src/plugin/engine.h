@@ -34,6 +34,10 @@ struct rr_status {
 	int64_t buffer_bytes;
 	char last_saved[512];
 	char last_error[256];
+	/* True while the buffer holds closed footage a save could select (the
+	 * first segment has closed). The UI keeps Save unavailable until then;
+	 * "since last save" is the engine's answer, not this gate. */
+	bool can_save;
 };
 
 void rr_engine_init(void);                         /* starts the worker */
@@ -42,6 +46,10 @@ void rr_engine_start(const struct rr_config *cfg); /* cfg is copied */
 void rr_engine_stop(void);
 void rr_engine_save(void);
 bool rr_engine_wait_off(uint32_t timeout_ms); /* for PROFILE_CHANGING */
+
+/* The save-sound setting of the live settings. A save that is refused before
+ * any session exists still honors it. Thread-safe. */
+void rr_engine_set_save_sound(bool on);
 
 /* B8/D16, before a video reset (a profile switch): OBS resets the video
  * subsystem on the switch, and libobs only performs that reset while no
